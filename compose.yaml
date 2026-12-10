@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PP_OWNER_PASSWORD: ${PP_OWNER_PASSWORD}
+      PP_APP_PASSWORD: ${PP_APP_PASSWORD}
+    volumes:
+      - ./db/roles.sh:/docker-entrypoint-initdb.d/roles.sh:ro
+    ports:
+      - "5433:5432"
+    healthcheck:
+      # -h makes the check wait for the final server, not the init server.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d payrollpilot"]
+      interval: 2s
+      retries: 30
+
+  # One-shot: rebuilds the schema as the owner, seeds, then exits. The only service with the owner credential.
+  rebuild:
+    build: .
+    command: ["python", "-m", "payrollpilot.rebuild_db"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PP_OWNER_DSN: postgresql://pp_owner:${PP_OWNER_PASSWORD}@postgres:5432/payrollpilot
+      PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
+      PP_MASTER_KEY: ${PP_MASTER_KEY}
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    depends_on:
+      rebuild:
+        condition: service_completed_successfully
+    environment:
+      PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
+      PP_MASTER_KEY: ${PP_MASTER_KEY}
