@@ -43,7 +43,9 @@ The design, the system design, the plans and the project log live in the Obsidia
 - Postgres through `psycopg`. `payrollpilot/schema.sql` rebuilds the database at start-up: no ORM, no migrations.
 - `cryptography` (Fernet) for a data key per client. `openpyxl` and `csv` for files. Pydantic for model answers.
 - Model port with an OpenRouter adapter through the `openai` SDK. No LangChain in the pipeline.
-- OpenTelemetry to `grafana/otel-lgtm`. Docker Compose runs everything.
+- OpenTelemetry to `grafana/otel-lgtm`. Docker Compose runs everything: `docker compose up` starts `postgres`,
+  `redis`, the one-shot `rebuild`, `api` and `worker`.
+- `defusedxml` must stay installed: openpyxl uses it to parse untrusted workbooks safely.
 - Tests: `uv run --env-file .env pytest`, with the `postgres` service running (`docker compose up -d postgres`).
 
 ## Security rules for code
@@ -55,6 +57,13 @@ The design, the system design, the plans and the project log live in the Obsidia
   `client_transaction(client_id)`, which sets the client for one transaction.
 - Every personal value is stored encrypted with the client's data key. Plain columns hold IDs, dates and statuses only.
 - Logs, traces and model requests carry IDs, never personal values.
+- A foreign key between two tables that both have `client_id` includes `client_id`.
+- A new table in `app` gets the client policy, or a place in `DIRECTORY_TABLES` (IDs only). A new plain column goes into
+  `PLAIN_COLUMNS`. Both lists live in `tests/test_schema_security.py`; a change to them is a deliberate, reviewed step.
+- Enqueue a job only after the transaction that wrote its data has committed. Queue messages carry IDs only.
+- Only the one-shot `rebuild` service holds the owner credential. `api` and `worker` connect as `pp_app`.
+- Uploaded files are untrusted. Read them only through `tables.read_rows` and `tables.sheet_names`: they cap the size,
+  and every parse failure becomes `UnreadableFile` with the error type only, because library messages can quote cells.
 
 ## Working with the developer
 

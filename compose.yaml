@@ -27,6 +27,13 @@ services:
       PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
       PP_MASTER_KEY: ${PP_MASTER_KEY}
 
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
   api:
     build: .
     ports:
@@ -34,6 +41,22 @@ services:
     depends_on:
       rebuild:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     environment:
       PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
       PP_MASTER_KEY: ${PP_MASTER_KEY}
+      PP_BROKER_URL: redis://redis:6379/0
+
+  worker:
+    build: .
+    command: ["celery", "-A", "payrollpilot.worker", "worker", "--loglevel=INFO", "--concurrency=2"]
+    depends_on:
+      rebuild:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
+      PP_MASTER_KEY: ${PP_MASTER_KEY}
+      PP_BROKER_URL: redis://redis:6379/0

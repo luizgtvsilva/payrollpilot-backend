@@ -1,5 +1,7 @@
+import json
 import logging
 import os
+from typing import Any
 
 import psycopg
 from cryptography.fernet import Fernet
@@ -28,3 +30,12 @@ def client_cipher(conn: psycopg.Connection, client_id: str) -> Fernet:
     cipher = Fernet(_master().decrypt(row[0]))
     logger.info("unwrapped data key client_id=%s", client_id)
     return cipher
+
+
+def seal_json(cipher: Fernet, value: object) -> bytes:
+    """A value as JSON, encrypted with the client's key: how every personal payload is stored."""
+    return cipher.encrypt(json.dumps(value).encode())
+
+
+def open_json(cipher: Fernet, token: bytes) -> Any:
+    return json.loads(cipher.decrypt(token))

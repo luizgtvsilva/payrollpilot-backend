@@ -3,6 +3,19 @@ drop schema if exists app cascade;
 create schema app;
 grant usage on schema app to pp_app;
 
+drop schema if exists control cascade;
+create schema control;
+grant usage on schema control to pp_app;
+
+-- Stands in for the regional control plane (design 5.6). Generic headers per country, decision 40.
+create table control.header_dictionary (
+    country char(2) not null,
+    header text not null,  -- cleaned form (matching.clean_header)
+    target text not null,
+    primary key (country, header)
+);
+grant select on control.header_dictionary to pp_app;
+
 -- Directory: read before a client context exists, so no row-level security. pp_app reads only.
 create table app.clients (
     id text primary key,
@@ -43,5 +56,132 @@ create policy client_isolation on app.client_keys
 
 alter table app.approved_cycle_rows enable row level security;
 create policy client_isolation on app.approved_cycle_rows
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+-- Directory: finds the client of an upload before a client context exists. IDs only.
+create table app.upload_clients (
+    upload_id uuid primary key,
+    client_id text not null references app.clients,
+    unique (upload_id, client_id)
+);
+grant select, insert on app.upload_clients to pp_app;
+
+-- Every reference below carries client_id, so a row can never point at another client's row.
+create table app.uploads (
+    upload_id uuid primary key,
+    client_id text not null,
+    period date not null,
+    uploaded_by text not null references app.users,
+    created_at timestamptz not null default now(),
+    unique (upload_id, client_id),
+    foreign key (upload_id, client_id) references app.upload_clients (upload_id, client_id)
+);
+create table app.upload_rounds (
+    upload_id uuid not null,
+    round int not null check (round >= 1),
+    client_id text not null,
+    file_format text not null check (file_format in ('xlsx', 'csv')),
+    sheet bytea,          -- Fernet token of the chosen sheet name, or null
+    file bytea not null,  -- Fernet token of the raw file
+    uploaded_by text not null references app.users,
+    created_at timestamptz not null default now(),
+    primary key (upload_id, round),
+    unique (upload_id, round, client_id),
+    foreign key (upload_id, client_id) references app.uploads (upload_id, client_id)
+);
+-- The status of a round is its latest event.
+create table app.upload_events (
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    status text not null check (status in
+        ('received', 'unreadable', 'awaiting_header_row', 'header_row_chosen', 'awaiting_mapping', 'checking')),
+    created_at timestamptz not null default clock_timestamp(),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
+);
+create table app.header_row_choices (
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    header_row int not null check (header_row >= 0),
+    chosen_by text not null references app.users,
+    created_at timestamptz not null default now(),
+    primary key (upload_id, round),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
+);
+create table app.round_matches (
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    tier text not null check (tier in ('exact', 'close', 'new')),
+    mapping_id uuid,         -- exact: the applied mapping; close: the closest one; new: null
+    mapping_version int,
+    payload bytea not null,  -- Fernet token: header_row, proposals, missing
+    created_at timestamptz not null default now(),
+    primary key (upload_id, round),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
+);
+create table app.mapping_versions (
+    mapping_id uuid not null,
+    version int not null check (version >= 1),
+    client_id text not null references app.clients,
+    upload_id uuid not null,  -- the round whose confirmation created this version
+    round int not null,
+    confirmed_by text not null references app.users,
+    payload bytea not null,   -- Fernet token: header_row and columns (entry -> target)
+    created_at timestamptz not null default now(),
+    primary key (mapping_id, version),
+    unique (mapping_id, version, client_id),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
+);
+-- The mapping a round uses.
+create table app.round_mappings (
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    mapping_id uuid not null,
+    mapping_version int not null,
+    created_at timestamptz not null default now(),
+    primary key (upload_id, round),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id),
+    foreign key (mapping_id, mapping_version, client_id)
+        references app.mapping_versions (mapping_id, version, client_id)
+);
+grant select, insert on app.uploads, app.upload_rounds, app.upload_events, app.header_row_choices,
+    app.round_matches, app.mapping_versions, app.round_mappings to pp_app;
+
+alter table app.uploads enable row level security;
+create policy client_isolation on app.uploads
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.upload_rounds enable row level security;
+create policy client_isolation on app.upload_rounds
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.upload_events enable row level security;
+create policy client_isolation on app.upload_events
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.header_row_choices enable row level security;
+create policy client_isolation on app.header_row_choices
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.round_matches enable row level security;
+create policy client_isolation on app.round_matches
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.mapping_versions enable row level security;
+create policy client_isolation on app.mapping_versions
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.round_mappings enable row level security;
+create policy client_isolation on app.round_mappings
     using (client_id = current_setting('pp.client_id', true))
     with check (client_id = current_setting('pp.client_id', true));
