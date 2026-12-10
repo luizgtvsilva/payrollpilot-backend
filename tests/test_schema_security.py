@@ -6,7 +6,7 @@ from payrollpilot.db import app_connect, client_transaction, owner_connect
 # `control` arrives with the shared rule tables (plan 4). They have no client policy by design (section 9.4).
 SCHEMAS = ["app", "control"]
 # Read before a client context exists, to check access. They hold no personal values.
-DIRECTORY_TABLES = {"app.clients", "app.users", "app.user_clients"}
+DIRECTORY_TABLES = {"app.clients", "app.users", "app.user_clients", "app.upload_clients"}
 CLIENT_POLICY = "(client_id = current_setting('pp.client_id'::text, true))"
 # Plain (not encrypted) columns: IDs, codes, dates, statuses and company names only. Add a new plain column here
 # on purpose; a personal value goes inside an encrypted payload instead (design 5.6).
@@ -17,6 +17,24 @@ PLAIN_COLUMNS = {
     "app.client_keys.client_id", "app.client_keys.created_at",
     "app.approved_cycle_rows.client_id", "app.approved_cycle_rows.period",
     "app.approved_cycle_rows.employee_id", "app.approved_cycle_rows.created_at",
+    # Plan 2: uploads, rounds, status events and mappings. The file, the sheet name and every payload are bytea.
+    "app.upload_clients.upload_id", "app.upload_clients.client_id",
+    "app.uploads.upload_id", "app.uploads.client_id", "app.uploads.period", "app.uploads.uploaded_by",
+    "app.uploads.created_at",
+    "app.upload_rounds.upload_id", "app.upload_rounds.round", "app.upload_rounds.client_id",
+    "app.upload_rounds.file_format", "app.upload_rounds.uploaded_by", "app.upload_rounds.created_at",
+    "app.upload_events.upload_id", "app.upload_events.round", "app.upload_events.client_id",
+    "app.upload_events.status", "app.upload_events.created_at",
+    "app.header_row_choices.upload_id", "app.header_row_choices.round", "app.header_row_choices.client_id",
+    "app.header_row_choices.header_row", "app.header_row_choices.chosen_by", "app.header_row_choices.created_at",
+    "app.round_matches.upload_id", "app.round_matches.round", "app.round_matches.client_id",
+    "app.round_matches.tier", "app.round_matches.mapping_id", "app.round_matches.mapping_version",
+    "app.round_matches.created_at",
+    "app.mapping_versions.mapping_id", "app.mapping_versions.version", "app.mapping_versions.client_id",
+    "app.mapping_versions.upload_id", "app.mapping_versions.round", "app.mapping_versions.confirmed_by",
+    "app.mapping_versions.created_at",
+    "app.round_mappings.upload_id", "app.round_mappings.round", "app.round_mappings.client_id",
+    "app.round_mappings.mapping_id", "app.round_mappings.mapping_version", "app.round_mappings.created_at",
 }
 
 
@@ -80,6 +98,22 @@ def test_every_app_table_has_the_client_policy():
                 unprotected.append(t)
     assert set(tables) > DIRECTORY_TABLES
     assert unprotected == []
+
+
+def test_references_between_client_tables_carry_the_client_id():
+    # Fails closed: a foreign key between two tables that both have client_id must include it.
+    with owner_connect() as conn:
+        rows = conn.execute(
+            "select con.conname,"
+            " exists (select 1 from pg_attribute a where a.attrelid = con.conrelid and a.attname = 'client_id'),"
+            " exists (select 1 from pg_attribute a where a.attrelid = con.confrelid and a.attname = 'client_id'),"
+            " exists (select 1 from pg_attribute a where a.attrelid = con.conrelid and a.attname = 'client_id'"
+            "         and a.attnum = any(con.conkey))"
+            " from pg_constraint con join pg_namespace n on n.oid = con.connamespace"
+            " where con.contype = 'f' and n.nspname = 'app'"
+        ).fetchall()
+    loose = [name for name, here, there, included in rows if here and there and not included]
+    assert loose == []
 
 
 def test_plain_columns_hold_no_personal_values():

@@ -1,0 +1,279 @@
+"""Uploads: storage, the matching job, the confirmation and the header-row choice (design 6.2, 6.5)."""
+
+import logging
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import date
+from uuid import UUID, uuid4
+
+import psycopg
+from cryptography.fernet import Fernet
+
+from payrollpilot.crypto import client_cipher, open_json, seal_json
+from payrollpilot.db import app_connect, client_transaction
+from payrollpilot.fields import IGNORE, REQUIRED, TARGETS
+from payrollpilot.matching import (
+    HEADER_SEARCH_ROWS, Cell, Proposal, SavedMapping, decide_tier, find_header_row, fingerprint_entries,
+    has_header_text, missing_columns, propose,
+)
+from payrollpilot.tables import UnreadableFile, read_rows
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RoundMatch:
+    tier: str
+    header_row: int
+    mapping_id: UUID | None
+    mapping_version: int | None
+    proposals: list[Proposal]
+    missing: dict[str, str]  # close tier: entries of the saved mapping that the file no longer has
+
+
+class MappingRejected(Exception):
+    def __init__(self, reasons: list[str]):
+        super().__init__("; ".join(reasons))
+        self.reasons = reasons
+
+
+class RoundStateConflict(Exception):
+    def __init__(self, status: str | None):
+        super().__init__(f"upload is {status}")
+        self.status = status
+
+
+def create_upload(
+    conn: psycopg.Connection, client_id: str, period: date, user: str, file_format: str, sheet: str | None, data: bytes
+) -> UUID:
+    """Stores round 1 of a new upload, with the file and the sheet name encrypted with the client's key."""
+    cipher = client_cipher(conn, client_id)
+    upload_id = uuid4()
+    conn.execute("insert into app.upload_clients (upload_id, client_id) values (%s, %s)", (upload_id, client_id))
+    conn.execute(
+        "insert into app.uploads (upload_id, client_id, period, uploaded_by) values (%s, %s, %s, %s)",
+        (upload_id, client_id, period, user),
+    )
+    conn.execute(
+        "insert into app.upload_rounds (upload_id, round, client_id, file_format, sheet, file, uploaded_by)"
+        " values (%s, 1, %s, %s, %s, %s, %s)",
+        (upload_id, client_id, file_format, cipher.encrypt(sheet.encode()) if sheet else None, cipher.encrypt(data), user),
+    )
+    record_status(conn, client_id, upload_id, 1, "received")
+    return upload_id
+
+
+def client_of_upload(upload_id: UUID) -> str | None:
+    """The upload's client, from the directory. Runs before any client context exists."""
+    with app_connect() as conn:
+        row = conn.execute("select client_id from app.upload_clients where upload_id = %s", (upload_id,)).fetchone()
+    return row[0] if row else None
+
+
+def latest_status(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> str | None:
+    row = conn.execute(
+        "select status from app.upload_events where upload_id = %s and round = %s order by created_at desc limit 1",
+        (upload_id, round_no),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def record_status(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, status: str) -> None:
+    conn.execute(
+        "insert into app.upload_events (upload_id, round, client_id, status) values (%s, %s, %s, %s)",
+        (upload_id, round_no, client_id, status),
+    )
+
+
+def match_round(upload_id: UUID, round_no: int) -> None:
+    """The matching job: header row, fingerprint, tier and proposals for one round. Safe to run twice."""
+    client_id = client_of_upload(upload_id)
+    if client_id is None:
+        logger.warning("matching skipped: unknown upload_id=%s", upload_id)
+        return
+    with client_transaction(client_id) as conn:
+        _lock_round(conn, upload_id, round_no)
+        if latest_status(conn, upload_id, round_no) not in ("received", "header_row_chosen"):
+            return  # a repeated delivery: the round was already matched
+        cipher = client_cipher(conn, client_id)
+        try:
+            rows = _round_rows(conn, cipher, upload_id, round_no)
+        except UnreadableFile as error:
+            _mark_unreadable(conn, client_id, upload_id, round_no, str(error))
+            return
+        saved = _saved_mappings(conn, cipher, client_id)
+        chosen = conn.execute(
+            "select header_row from app.header_row_choices where upload_id = %s and round = %s", (upload_id, round_no)
+        ).fetchone()
+        header_row = chosen[0] if chosen else find_header_row(rows, saved)
+        if header_row is None:
+            if has_header_text(rows):
+                record_status(conn, client_id, upload_id, round_no, "awaiting_header_row")
+            else:
+                _mark_unreadable(conn, client_id, upload_id, round_no, "no row with header text")
+            return
+        entries = fingerprint_entries(rows[header_row])
+        headers = ["" if cell is None else str(cell) for cell in rows[header_row][: len(entries)]]
+        tier, mapping = decide_tier(entries, saved)
+        proposals = propose(entries, headers, mapping, _header_dictionary(conn, client_id))
+        missing = missing_columns(entries, mapping) if tier == "close" else {}
+        conn.execute(
+            "insert into app.round_matches (upload_id, round, client_id, tier, mapping_id, mapping_version, payload)"
+            " values (%s, %s, %s, %s, %s, %s, %s)",
+            (
+                upload_id, round_no, client_id, tier,
+                mapping.mapping_id if mapping else None, mapping.version if mapping else None,
+                seal_json(cipher, {
+                    "header_row": header_row, "proposals": [asdict(p) for p in proposals], "missing": missing,
+                }),
+            ),
+        )
+        if tier == "exact":
+            _use_mapping(conn, client_id, upload_id, round_no, mapping.mapping_id, mapping.version)
+            record_status(conn, client_id, upload_id, round_no, "checking")
+        else:
+            record_status(conn, client_id, upload_id, round_no, "awaiting_mapping")
+
+
+def round_match(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> RoundMatch | None:
+    """The stored match of a round. The client comes from the row, which only its own client context can see."""
+    row = conn.execute(
+        "select client_id, tier, mapping_id, mapping_version, payload from app.round_matches"
+        " where upload_id = %s and round = %s",
+        (upload_id, round_no),
+    ).fetchone()
+    if row is None:
+        return None
+    client_id, tier, mapping_id, mapping_version, payload = row
+    data = open_json(client_cipher(conn, client_id), payload)
+    return RoundMatch(
+        tier, data["header_row"], mapping_id, mapping_version,
+        [Proposal(**proposal) for proposal in data["proposals"]], data["missing"],
+    )
+
+
+def confirm_mapping(
+    conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, user: str, decisions: dict[str, str]
+) -> tuple[UUID, int]:
+    """Saves the kept columns plus the user's decisions as a new mapping version; the round moves to `checking`."""
+    _lock_round(conn, upload_id, round_no)
+    _require_status(conn, upload_id, round_no, "awaiting_mapping")
+    match = round_match(conn, upload_id, round_no)
+    columns = {p.entry: p.target for p in match.proposals if not p.needs_confirmation} | decisions
+    reasons = _mapping_problems(match.proposals, decisions, columns)
+    if reasons:
+        raise MappingRejected(reasons)
+    if match.tier == "close":
+        mapping_id = match.mapping_id
+        version = conn.execute(
+            "select max(version) + 1 from app.mapping_versions where mapping_id = %s", (mapping_id,)
+        ).fetchone()[0]
+    else:
+        mapping_id, version = uuid4(), 1
+    conn.execute(
+        "insert into app.mapping_versions (mapping_id, version, client_id, upload_id, round, confirmed_by, payload)"
+        " values (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            mapping_id, version, client_id, upload_id, round_no, user,
+            seal_json(client_cipher(conn, client_id), {"header_row": match.header_row, "columns": columns}),
+        ),
+    )
+    _use_mapping(conn, client_id, upload_id, round_no, mapping_id, version)
+    record_status(conn, client_id, upload_id, round_no, "checking")
+    return mapping_id, version
+
+
+def choose_header_row(
+    conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, user: str, header_row: int
+) -> None:
+    """Records the user's header row (decision 41); the matching job runs again with it."""
+    _lock_round(conn, upload_id, round_no)
+    _require_status(conn, upload_id, round_no, "awaiting_header_row")
+    rows = _round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
+    if not 0 <= header_row < min(HEADER_SEARCH_ROWS, len(rows)):
+        raise MappingRejected([f"row {header_row} is not one of the first rows of the file"])
+    if not fingerprint_entries(rows[header_row]):
+        raise MappingRejected([f"row {header_row} has no header text"])
+    conn.execute(
+        "insert into app.header_row_choices (upload_id, round, client_id, header_row, chosen_by)"
+        " values (%s, %s, %s, %s, %s)",
+        (upload_id, round_no, client_id, header_row, user),
+    )
+    record_status(conn, client_id, upload_id, round_no, "header_row_chosen")
+
+
+def first_rows(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int) -> list[list[str]]:
+    """The first rows of the round's table as text, for the user who picks the header row."""
+    rows = _round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
+    return [["" if cell is None else str(cell) for cell in row] for row in rows[:HEADER_SEARCH_ROWS]]
+
+
+def _mark_unreadable(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, reason: str) -> None:
+    # The reason is our own text or an error type, never a cell value (UnreadableFile).
+    logger.warning("unreadable file upload_id=%s round=%s reason=%s", upload_id, round_no, reason)
+    record_status(conn, client_id, upload_id, round_no, "unreadable")
+
+
+def _lock_round(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> None:
+    # Serialises the job and the user's actions on one round. pp_app has no UPDATE right, so no SELECT ... FOR UPDATE.
+    conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{upload_id}:{round_no}",))
+
+
+def _require_status(conn: psycopg.Connection, upload_id: UUID, round_no: int, *allowed: str) -> None:
+    status = latest_status(conn, upload_id, round_no)
+    if status not in allowed:
+        raise RoundStateConflict(status)
+
+
+def _round_rows(conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int) -> list[list[Cell]]:
+    file_format, sheet, file = conn.execute(
+        "select file_format, sheet, file from app.upload_rounds where upload_id = %s and round = %s",
+        (upload_id, round_no),
+    ).fetchone()
+    return read_rows(cipher.decrypt(file), file_format, cipher.decrypt(sheet).decode() if sheet else None)
+
+
+def _saved_mappings(conn: psycopg.Connection, cipher: Fernet, client_id: str) -> list[SavedMapping]:
+    """The newest version of each of the client's mappings, newest first."""
+    rows = conn.execute(
+        "select mapping_id, version, payload from ("
+        "  select distinct on (mapping_id) mapping_id, version, payload, created_at from app.mapping_versions"
+        "  where client_id = %s order by mapping_id, version desc"
+        ") latest order by created_at desc",
+        (client_id,),
+    ).fetchall()
+    mappings = []
+    for mapping_id, version, payload in rows:
+        data = open_json(cipher, payload)
+        mappings.append(SavedMapping(mapping_id, version, data["header_row"], data["columns"]))
+    return mappings
+
+
+def _header_dictionary(conn: psycopg.Connection, client_id: str) -> dict[str, str]:
+    return dict(conn.execute(
+        "select d.header, d.target from control.header_dictionary d"
+        " join app.clients c on c.country = d.country where c.id = %s",
+        (client_id,),
+    ).fetchall())
+
+
+def _use_mapping(
+    conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, mapping_id: UUID, version: int
+) -> None:
+    conn.execute(
+        "insert into app.round_mappings (upload_id, round, client_id, mapping_id, mapping_version)"
+        " values (%s, %s, %s, %s, %s)",
+        (upload_id, round_no, client_id, mapping_id, version),
+    )
+
+
+def _mapping_problems(proposals: list[Proposal], decisions: dict[str, str], columns: dict[str, str]) -> list[str]:
+    entries = {p.entry for p in proposals}
+    reasons = [f"'{entry}' is not a column of this file" for entry in decisions if entry not in entries]
+    reasons += [f"no decision for column '{p.header}'" for p in proposals if p.needs_confirmation and p.entry not in decisions]
+    reasons += [f"'{target}' is not an allowed target" for target in decisions.values() if target not in TARGETS]
+    used = Counter(target for entry, target in columns.items() if entry in entries and target != IGNORE)
+    reasons += [f"target '{target}' is used by more than one column" for target, count in used.items() if count > 1]
+    mapped = set(columns.values())
+    reasons += [f"no column is mapped to '{field}'" for field in REQUIRED if field not in mapped]
+    return reasons

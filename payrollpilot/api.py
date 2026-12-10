@@ -1,11 +1,24 @@
 import logging
+from dataclasses import asdict
+from datetime import date
+from pathlib import Path
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+import psycopg
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 from psycopg.rows import class_row
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from payrollpilot.db import app_connect
+from payrollpilot.db import app_connect, client_transaction
+from payrollpilot.fields import TARGETS
+from payrollpilot.tables import MAX_UPLOAD_BYTES, UnreadableFile, sheet_names
+from payrollpilot.uploads import (
+    MappingRejected, RoundStateConflict, choose_header_row, client_of_upload, confirm_mapping, create_upload,
+    first_rows, latest_status, round_match,
+)
+from payrollpilot.worker import match_round_task
 
 # INFO, so every key unwrap shows in the container log (design 5.6). Uvicorn configures only its own loggers.
 # Plan 6 replaces this with OpenTelemetry.
@@ -20,6 +33,63 @@ class Client(BaseModel):
     country: str
 
 
+class UploadStatus(BaseModel):
+    upload_id: UUID
+    client_id: str
+    period: str  # YYYY-MM
+    round: int
+    status: str | None
+    tier: str | None  # None before the round is matched
+
+
+class MappingColumn(BaseModel):
+    entry: str
+    header: str
+    target: str | None
+    source: str | None
+    needs_confirmation: bool
+
+
+class MappingView(BaseModel):
+    round: int
+    tier: str
+    header_row: int
+    columns: list[MappingColumn]
+    missing: dict[str, str]
+    targets: list[str]
+
+
+class MappingDecision(BaseModel):
+    round: int = Field(ge=1)
+    columns: dict[str, str]  # fingerprint entry -> target
+
+
+class MappingConfirmed(BaseModel):
+    mapping_id: UUID
+    version: int
+    status: str
+
+
+class HeaderRowChoice(BaseModel):
+    round: int = Field(ge=1)
+    header_row: int = Field(ge=0)
+
+
+@app.exception_handler(MappingRejected)
+def mapping_rejected(request: Request, error: MappingRejected) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": error.reasons})
+
+
+@app.exception_handler(UnreadableFile)
+def unreadable_file(request: Request, error: UnreadableFile) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": f"the file could not be read: {error}"})
+
+
+@app.exception_handler(RoundStateConflict)
+def round_state_conflict(request: Request, error: RoundStateConflict) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": f"upload is {error.status}"})
+
+
 # POC identity: a trusted header names a seeded user. Production takes the user from TMF's single sign-on.
 def current_user(x_user_id: Annotated[str | None, Header()] = None) -> str:
     if x_user_id is not None:
@@ -29,19 +99,36 @@ def current_user(x_user_id: Annotated[str | None, Header()] = None) -> str:
     raise HTTPException(status_code=401, detail="Unknown user")
 
 
-def require_client_access(client_id: str, user: Annotated[str, Depends(current_user)]) -> str:
-    # An unknown client also gets 403, so the API does not reveal which clients exist.
+CurrentUser = Annotated[str, Depends(current_user)]
+
+
+def has_access(user: str, client_id: str) -> bool:
     with app_connect() as conn:
-        allowed = conn.execute(
+        return conn.execute(
             "select 1 from app.user_clients where user_id = %s and client_id = %s", (user, client_id)
-        ).fetchone()
-    if not allowed:
+        ).fetchone() is not None
+
+
+def require_client_access(client_id: str, user: CurrentUser) -> str:
+    # An unknown client also gets 403, so the API does not reveal which clients exist.
+    if not has_access(user, client_id):
         raise HTTPException(status_code=403, detail="No access to this client")
     return client_id
 
 
+def require_upload_access(upload_id: UUID, user: CurrentUser) -> tuple[str, UUID]:
+    # An unknown upload also gets 403, the same as an upload of another client.
+    client_id = client_of_upload(upload_id)
+    if client_id is None or not has_access(user, client_id):
+        raise HTTPException(status_code=403, detail="No access to this upload")
+    return client_id, upload_id
+
+
+UploadAccess = Annotated[tuple[str, UUID], Depends(require_upload_access)]
+
+
 @app.get("/clients")
-def list_clients(user: Annotated[str, Depends(current_user)]) -> list[Client]:
+def list_clients(user: CurrentUser) -> list[Client]:
     with app_connect() as conn, conn.cursor(row_factory=class_row(Client)) as cur:
         return cur.execute(
             "select c.id, c.name, c.country from app.clients c"
@@ -55,3 +142,105 @@ def list_clients(user: Annotated[str, Depends(current_user)]) -> list[Client]:
 def get_client(client_id: Annotated[str, Depends(require_client_access)]) -> Client:
     with app_connect() as conn, conn.cursor(row_factory=class_row(Client)) as cur:
         return cur.execute("select id, name, country from app.clients where id = %s", (client_id,)).fetchone()
+
+
+@app.post("/clients/{client_id}/uploads", status_code=202)
+def upload_file(
+    client_id: Annotated[str, Depends(require_client_access)],
+    user: CurrentUser,
+    period: Annotated[str, Form(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")],
+    file: UploadFile,
+    sheet: Annotated[str | None, Form()] = None,
+) -> UploadStatus:
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="the file is larger than 10 MB")
+    file_format = Path(file.filename or "").suffix.lower().lstrip(".")
+    if file_format not in ("xlsx", "csv"):
+        raise HTTPException(status_code=415, detail="upload a .xlsx or .csv file")
+    sheet = _checked_sheet(data, sheet) if file_format == "xlsx" else None
+    year, month = (int(part) for part in period.split("-"))
+    with client_transaction(client_id) as conn:
+        upload_id = create_upload(conn, client_id, date(year, month, 1), user, file_format, sheet, data)
+        response = _upload_status(conn, upload_id)
+    # Enqueue only after the commit, so the worker finds the upload.
+    # ponytail: if the enqueue fails after the commit, the round stays "received"; plan 6 adds a sweeper.
+    match_round_task.delay(str(upload_id), 1)
+    return response
+
+
+@app.get("/uploads/{upload_id}")
+def get_upload(access: UploadAccess) -> UploadStatus:
+    client_id, upload_id = access
+    with client_transaction(client_id) as conn:
+        return _upload_status(conn, upload_id)
+
+
+@app.get("/uploads/{upload_id}/first-rows")
+def get_first_rows(access: UploadAccess) -> dict[str, list[list[str]]]:
+    client_id, upload_id = access
+    with client_transaction(client_id) as conn:
+        return {"rows": first_rows(conn, client_id, upload_id, _latest_round(conn, upload_id))}
+
+
+@app.post("/uploads/{upload_id}/header-row", status_code=202)
+def post_header_row(access: UploadAccess, user: CurrentUser, choice: HeaderRowChoice) -> UploadStatus:
+    client_id, upload_id = access
+    with client_transaction(client_id) as conn:
+        choose_header_row(conn, client_id, upload_id, choice.round, user, choice.header_row)
+        response = _upload_status(conn, upload_id)
+    match_round_task.delay(str(upload_id), choice.round)  # after the commit, as for an upload
+    return response
+
+
+@app.get("/uploads/{upload_id}/mapping")
+def get_mapping(access: UploadAccess) -> MappingView:
+    client_id, upload_id = access
+    with client_transaction(client_id) as conn:
+        round_no = _latest_round(conn, upload_id)
+        match = round_match(conn, upload_id, round_no)
+        if match is None:
+            raise RoundStateConflict(latest_status(conn, upload_id, round_no))
+    return MappingView(
+        round=round_no, tier=match.tier, header_row=match.header_row,
+        columns=[MappingColumn(**asdict(proposal)) for proposal in match.proposals],
+        missing=match.missing, targets=list(TARGETS),
+    )
+
+
+@app.post("/uploads/{upload_id}/mapping/confirm")
+def post_mapping_confirm(access: UploadAccess, user: CurrentUser, decision: MappingDecision) -> MappingConfirmed:
+    client_id, upload_id = access
+    with client_transaction(client_id) as conn:
+        mapping_id, version = confirm_mapping(conn, client_id, upload_id, decision.round, user, decision.columns)
+        status = latest_status(conn, upload_id, decision.round)
+    return MappingConfirmed(mapping_id=mapping_id, version=version, status=status)
+
+
+def _checked_sheet(data: bytes, sheet: str | None) -> str | None:
+    names = sheet_names(data)  # an unreadable workbook raises UnreadableFile: 422
+    if sheet is None:
+        if len(names) > 1:
+            raise HTTPException(status_code=422, detail=f"choose a sheet: {', '.join(names)}")
+        return None
+    if sheet not in names:
+        raise HTTPException(status_code=422, detail=f"no sheet named '{sheet}'")
+    return sheet
+
+
+def _latest_round(conn: psycopg.Connection, upload_id: UUID) -> int:
+    return conn.execute("select max(round) from app.upload_rounds where upload_id = %s", (upload_id,)).fetchone()[0]
+
+
+def _upload_status(conn: psycopg.Connection, upload_id: UUID) -> UploadStatus:
+    client_id, period = conn.execute(
+        "select client_id, period from app.uploads where upload_id = %s", (upload_id,)
+    ).fetchone()
+    round_no = _latest_round(conn, upload_id)
+    tier = conn.execute(
+        "select tier from app.round_matches where upload_id = %s and round = %s", (upload_id, round_no)
+    ).fetchone()
+    return UploadStatus(
+        upload_id=upload_id, client_id=client_id, period=f"{period:%Y-%m}", round=round_no,
+        status=latest_status(conn, upload_id, round_no), tier=tier[0] if tier else None,
+    )

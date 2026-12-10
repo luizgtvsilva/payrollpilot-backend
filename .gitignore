@@ -224,3 +224,6 @@ __marimo__/
 
 # Superpowers brainstorm mockups and plan workspaces
 .superpowers/
+
+# Demo payroll files written by `python -m payrollpilot.demo_files demo-files`
+demo-files/

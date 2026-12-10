@@ -11,6 +11,9 @@ The design and the plans live outside this repository (see `CLAUDE.md`, "Where t
 3. Start everything: `docker compose up --build`. The `rebuild` service recreates the database with synthetic data
    on every start, then the API starts on http://localhost:8000/docs.
 4. Send the header `X-User-Id: ana` (access to both clients) or `X-User-Id: bruno` (access to `co-andes` only).
+5. Write demo files for both clients and two periods: `uv run python -m payrollpilot.demo_files demo-files`.
+6. Upload one, then poll `GET /uploads/<upload_id>` until the status changes:
+   `curl -s -H 'X-User-Id: ana' -F period=2026-12 -F file=@demo-files/it-lumen-2026-12.xlsx localhost:8000/clients/it-lumen/uploads`
 
 ## Test
 
