@@ -42,7 +42,8 @@ The design, the system design, the plans and the project log live in the Obsidia
 - Python 3.12, managed with `uv`. FastAPI for the API. Celery with Redis for background work.
 - Postgres through `psycopg`. `payrollpilot/schema.sql` rebuilds the database at start-up: no ORM, no migrations.
 - `cryptography` (Fernet) for a data key per client. `openpyxl` and `csv` for files. Pydantic for model answers.
-- Model port with an OpenRouter adapter through the `openai` SDK. No LangChain in the pipeline.
+- Model port with an OpenRouter adapter through the `openai` SDK (`payrollpilot/openrouter.py`). No LangChain in the
+  pipeline. The fast model comes from `OPENROUTER_FAST_MODEL`; `OPENROUTER_STRONG_MODEL` waits for escalation (plan 7).
 - OpenTelemetry to `grafana/otel-lgtm`. Docker Compose runs everything: `docker compose up` starts `postgres`,
   `redis`, the one-shot `rebuild`, `api` and `worker`.
 - `defusedxml` must stay installed: openpyxl uses it to parse untrusted workbooks safely.
@@ -64,6 +65,12 @@ The design, the system design, the plans and the project log live in the Obsidia
 - Only the one-shot `rebuild` service holds the owner credential. `api` and `worker` connect as `pp_app`.
 - Uploaded files are untrusted. Read them only through `tables.read_rows` and `tables.sheet_names`: they cap the size,
   and every parse failure becomes `UnreadableFile` with the error type only, because library messages can quote cells.
+- Every model call goes through `gateway.resolve_with_model`. It sends headers, code profiles and masked values
+  (`masking.mask_cell`) only. Headers are not masked (design 5.6).
+- No model call inside a transaction or under the round lock: the matching job calls the model between its two
+  transactions.
+- Tests never call OpenRouter: `tests/conftest.py` replaces `gateway.complete_json` with a fake and removes the key.
+  Only the `worker` service holds `OPENROUTER_API_KEY`.
 
 ## Working with the developer
 

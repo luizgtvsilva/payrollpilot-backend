@@ -7,6 +7,7 @@ dependencies = [
     "cryptography>=51.0.1",
     "defusedxml>=0.7.1",
     "fastapi>=0.166.0",
+    "openai>=3.66",
     "openpyxl>=3.1.5",
     "psycopg[binary]>=3.3.10",
     "python-multipart>=0.0.34",

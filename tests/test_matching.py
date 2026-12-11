@@ -3,8 +3,8 @@ from datetime import date
 from uuid import uuid4
 
 from payrollpilot.matching import (
-    SavedMapping, clean_header, decide_tier, find_header_row, fingerprint_entries, is_text_cell, missing_columns,
-    propose,
+    SavedMapping, clean_header, decide_tier, find_header_row, fingerprint_entries, is_strong, is_text_cell,
+    missing_columns, propose,
 )
 
 HEADERS = ["Matricola", "Nome", "Cognome", "Codice fiscale", "IBAN"]
@@ -112,3 +112,16 @@ def test_text_cell_check_is_fast_on_long_near_numbers():
     start = time.perf_counter()
     assert is_text_cell("1" * 50_000 + "x")
     assert time.perf_counter() - start < 1
+
+
+def test_strength_comes_from_code_signals():
+    assert is_strong("base_salary", "number", "new", {})
+    assert not is_strong("first_name", "number", "new", {})
+    assert is_strong("base_salary", "number", "close", {"ret mensual": "base_salary"})
+    assert not is_strong("bonus", "number", "close", {"ret mensual": "base_salary"})
+    assert is_strong("bonus", "number", "close", {})
+
+
+def test_ignore_is_never_strong():
+    # Every kind fits `ignore`, so the fit is no signal; a pre-selected `ignore` could hide a salary column.
+    assert not is_strong("ignore", "number", "new", {})

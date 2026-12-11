@@ -60,3 +60,5 @@ services:
       PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
       PP_MASTER_KEY: ${PP_MASTER_KEY}
       PP_BROKER_URL: redis://redis:6379/0
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
+      OPENROUTER_FAST_MODEL: ${OPENROUTER_FAST_MODEL}

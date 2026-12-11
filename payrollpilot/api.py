@@ -12,7 +12,7 @@ from psycopg.rows import class_row
 from pydantic import BaseModel, Field
 
 from payrollpilot.db import app_connect, client_transaction
-from payrollpilot.fields import TARGETS
+from payrollpilot.fields import DESCRIPTIONS, TARGETS
 from payrollpilot.tables import MAX_UPLOAD_BYTES, UnreadableFile, sheet_names
 from payrollpilot.uploads import (
     MappingRejected, RoundStateConflict, choose_header_row, client_of_upload, confirm_mapping, create_upload,
@@ -46,8 +46,11 @@ class MappingColumn(BaseModel):
     entry: str
     header: str
     target: str | None
-    source: str | None
+    source: str | None  # "saved", "dictionary", "model" or None
     needs_confirmation: bool
+    reason: str | None  # the model's short reason
+    strong: bool  # pre-select on the screen (design 6.5)
+    profile: dict | None  # kind, format, empty share, distinct count, length; never a value
 
 
 class MappingView(BaseModel):
@@ -56,7 +59,7 @@ class MappingView(BaseModel):
     header_row: int
     columns: list[MappingColumn]
     missing: dict[str, str]
-    targets: list[str]
+    targets: dict[str, str]  # target -> description
 
 
 class MappingDecision(BaseModel):
@@ -203,8 +206,10 @@ def get_mapping(access: UploadAccess) -> MappingView:
             raise RoundStateConflict(latest_status(conn, upload_id, round_no))
     return MappingView(
         round=round_no, tier=match.tier, header_row=match.header_row,
-        columns=[MappingColumn(**asdict(proposal)) for proposal in match.proposals],
-        missing=match.missing, targets=list(TARGETS),
+        columns=[
+            MappingColumn(**asdict(proposal), profile=match.profiles.get(proposal.entry)) for proposal in match.proposals
+        ],
+        missing=match.missing, targets={target: DESCRIPTIONS[target] for target in TARGETS},
     )
 
 

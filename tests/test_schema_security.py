@@ -35,6 +35,9 @@ PLAIN_COLUMNS = {
     "app.mapping_versions.created_at",
     "app.round_mappings.upload_id", "app.round_mappings.round", "app.round_mappings.client_id",
     "app.round_mappings.mapping_id", "app.round_mappings.mapping_version", "app.round_mappings.created_at",
+    # Plan 3: model calls. The messages and answers are in the payload.
+    "app.model_calls.call_id", "app.model_calls.upload_id", "app.model_calls.round", "app.model_calls.client_id",
+    "app.model_calls.model", "app.model_calls.outcome", "app.model_calls.created_at",
 }
 
 
