@@ -8,6 +8,7 @@ from openpyxl import Workbook
 
 from payrollpilot.api import app
 from payrollpilot.demo_files import payroll_file
+from payrollpilot.fields import DESCRIPTIONS
 from payrollpilot.seed import employees_of
 from payrollpilot.tables import MAX_UPLOAD_BYTES
 
@@ -120,3 +121,14 @@ def test_first_rows_of_an_unreadable_file_is_422():
     response = api.get(f"/uploads/{upload_id}/first-rows", headers=ANA)
     assert response.status_code == 422
     assert response.json()["detail"].startswith("the file could not be read")
+
+
+def test_mapping_view_shows_model_proposals_profiles_and_descriptions(model):
+    model.answers = {"Ret. mensual": "base_salary"}
+    upload_id = post_upload("co-andes", *demo("co-andes")).json()["upload_id"]
+    view = api.get(f"/uploads/{upload_id}/mapping", headers=ANA).json()
+    salary = next(c for c in view["columns"] if c["header"] == "Ret. mensual")
+    assert (salary["target"], salary["source"], salary["reason"], salary["strong"]) == ("base_salary", "model", "fake", True)
+    profile = salary["profile"]
+    assert (profile["kind"], profile["format"], profile["length"]) == ("number", "whole numbers", [7, 7])
+    assert view["targets"]["base_salary"] == DESCRIPTIONS["base_salary"]

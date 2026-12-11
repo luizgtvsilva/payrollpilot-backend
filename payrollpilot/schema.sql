@@ -148,8 +148,21 @@ create table app.round_mappings (
     foreign key (mapping_id, mapping_version, client_id)
         references app.mapping_versions (mapping_id, version, client_id)
 );
+-- Every model call (design 9.4). Its own key, so a repeated job adds a row and never collides. The user decision is
+-- the mapping version confirmed for the same upload and round: pp_app cannot update this row.
+create table app.model_calls (
+    call_id uuid primary key,
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    model text not null,     -- the model ID that the reply names; the requested ID when the call failed
+    outcome text not null check (outcome in ('answered', 'invalid', 'failed')),
+    payload bytea not null,  -- Fernet token: messages, raw answer, error type, validated answers, reasons
+    created_at timestamptz not null default now(),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
+);
 grant select, insert on app.uploads, app.upload_rounds, app.upload_events, app.header_row_choices,
-    app.round_matches, app.mapping_versions, app.round_mappings to pp_app;
+    app.round_matches, app.mapping_versions, app.round_mappings, app.model_calls to pp_app;
 
 alter table app.uploads enable row level security;
 create policy client_isolation on app.uploads
@@ -183,5 +196,10 @@ create policy client_isolation on app.mapping_versions
 
 alter table app.round_mappings enable row level security;
 create policy client_isolation on app.round_mappings
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.model_calls enable row level security;
+create policy client_isolation on app.model_calls
     using (client_id = current_setting('pp.client_id', true))
     with check (client_id = current_setting('pp.client_id', true));

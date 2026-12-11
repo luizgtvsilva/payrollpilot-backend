@@ -1,8 +1,9 @@
 """Uploads: storage, the matching job, the confirmation and the header-row choice (design 6.2, 6.5)."""
 
 import logging
+import os
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from uuid import UUID, uuid4
 
@@ -11,14 +12,19 @@ from cryptography.fernet import Fernet
 
 from payrollpilot.crypto import client_cipher, open_json, seal_json
 from payrollpilot.db import app_connect, client_transaction
-from payrollpilot.fields import IGNORE, REQUIRED, TARGETS
+from payrollpilot.fields import DESCRIPTIONS, IGNORE, REQUIRED, TARGETS
+from payrollpilot.gateway import ModelCall, column_profiles, data_rows, resolve_with_model
+from payrollpilot.masking import ColumnProfile
 from payrollpilot.matching import (
     HEADER_SEARCH_ROWS, Cell, Proposal, SavedMapping, decide_tier, find_header_row, fingerprint_entries,
-    has_header_text, missing_columns, propose,
+    has_header_text, is_strong, missing_columns, propose,
 )
 from payrollpilot.tables import UnreadableFile, read_rows
 
 logger = logging.getLogger(__name__)
+
+ALL_TARGETS = {target: DESCRIPTIONS[target] for target in TARGETS}
+MATCHABLE = ("received", "header_row_chosen")  # the statuses in which the job may match a round
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,20 @@ class RoundMatch:
     mapping_version: int | None
     proposals: list[Proposal]
     missing: dict[str, str]  # close tier: entries of the saved mapping that the file no longer has
+    profiles: dict[str, dict]  # entry -> ColumnProfile as a dict
+
+
+@dataclass(frozen=True)
+class PendingMatch:
+    """What transaction 1 of the job hands to the model call and to transaction 2."""
+    country: str
+    rows: list[list[Cell]]
+    header_row: int
+    tier: str
+    mapping: SavedMapping | None
+    proposals: list[Proposal]
+    missing: dict[str, str]
+    profiles: dict[str, ColumnProfile]
 
 
 class MappingRejected(Exception):
@@ -91,48 +111,16 @@ def match_round(upload_id: UUID, round_no: int) -> None:
     if client_id is None:
         logger.warning("matching skipped: unknown upload_id=%s", upload_id)
         return
-    with client_transaction(client_id) as conn:
-        _lock_round(conn, upload_id, round_no)
-        if latest_status(conn, upload_id, round_no) not in ("received", "header_row_chosen"):
-            return  # a repeated delivery: the round was already matched
-        cipher = client_cipher(conn, client_id)
-        try:
-            rows = _round_rows(conn, cipher, upload_id, round_no)
-        except UnreadableFile as error:
-            _mark_unreadable(conn, client_id, upload_id, round_no, str(error))
-            return
-        saved = _saved_mappings(conn, cipher, client_id)
-        chosen = conn.execute(
-            "select header_row from app.header_row_choices where upload_id = %s and round = %s", (upload_id, round_no)
-        ).fetchone()
-        header_row = chosen[0] if chosen else find_header_row(rows, saved)
-        if header_row is None:
-            if has_header_text(rows):
-                record_status(conn, client_id, upload_id, round_no, "awaiting_header_row")
-            else:
-                _mark_unreadable(conn, client_id, upload_id, round_no, "no row with header text")
-            return
-        entries = fingerprint_entries(rows[header_row])
-        headers = ["" if cell is None else str(cell) for cell in rows[header_row][: len(entries)]]
-        tier, mapping = decide_tier(entries, saved)
-        proposals = propose(entries, headers, mapping, _header_dictionary(conn, client_id))
-        missing = missing_columns(entries, mapping) if tier == "close" else {}
-        conn.execute(
-            "insert into app.round_matches (upload_id, round, client_id, tier, mapping_id, mapping_version, payload)"
-            " values (%s, %s, %s, %s, %s, %s, %s)",
-            (
-                upload_id, round_no, client_id, tier,
-                mapping.mapping_id if mapping else None, mapping.version if mapping else None,
-                seal_json(cipher, {
-                    "header_row": header_row, "proposals": [asdict(p) for p in proposals], "missing": missing,
-                }),
-            ),
-        )
-        if tier == "exact":
-            _use_mapping(conn, client_id, upload_id, round_no, mapping.mapping_id, mapping.version)
-            record_status(conn, client_id, upload_id, round_no, "checking")
-        else:
-            record_status(conn, client_id, upload_id, round_no, "awaiting_mapping")
+    pending = _match_with_code(client_id, upload_id, round_no)
+    if pending is None:
+        return
+    # No transaction and no round lock here: a model call takes seconds (plan 2, carried note).
+    call = resolve_with_model(
+        model=os.environ.get("OPENROUTER_FAST_MODEL", ""), country=pending.country, rows=pending.rows,
+        header_row=pending.header_row, proposals=pending.proposals, targets=ALL_TARGETS,
+        previous=pending.mapping.columns if pending.tier == "close" else None,
+    )
+    _store_model_match(client_id, upload_id, round_no, pending, call)
 
 
 def round_match(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> RoundMatch | None:
@@ -148,7 +136,7 @@ def round_match(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> Rou
     data = open_json(client_cipher(conn, client_id), payload)
     return RoundMatch(
         tier, data["header_row"], mapping_id, mapping_version,
-        [Proposal(**proposal) for proposal in data["proposals"]], data["missing"],
+        [Proposal(**proposal) for proposal in data["proposals"]], data["missing"], data["profiles"],
     )
 
 
@@ -206,6 +194,110 @@ def first_rows(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_
     """The first rows of the round's table as text, for the user who picks the header row."""
     rows = _round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
     return [["" if cell is None else str(cell) for cell in row] for row in rows[:HEADER_SEARCH_ROWS]]
+
+
+def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingMatch | None:
+    """Transaction 1: everything code decides. It writes the result, unless the model must still answer."""
+    with client_transaction(client_id) as conn:
+        _lock_round(conn, upload_id, round_no)
+        if latest_status(conn, upload_id, round_no) not in MATCHABLE:
+            return None  # a repeated delivery: the round was already matched
+        cipher = client_cipher(conn, client_id)
+        try:
+            rows = _round_rows(conn, cipher, upload_id, round_no)
+        except UnreadableFile as error:
+            _mark_unreadable(conn, client_id, upload_id, round_no, str(error))
+            return None
+        saved = _saved_mappings(conn, cipher, client_id)
+        chosen = conn.execute(
+            "select header_row from app.header_row_choices where upload_id = %s and round = %s", (upload_id, round_no)
+        ).fetchone()
+        header_row = chosen[0] if chosen else find_header_row(rows, saved)
+        if header_row is None:
+            if has_header_text(rows):
+                record_status(conn, client_id, upload_id, round_no, "awaiting_header_row")
+            else:
+                _mark_unreadable(conn, client_id, upload_id, round_no, "no row with header text")
+            return None
+        entries = fingerprint_entries(rows[header_row])
+        headers = ["" if cell is None else str(cell) for cell in rows[header_row][: len(entries)]]
+        tier, mapping = decide_tier(entries, saved)
+        missing = missing_columns(entries, mapping) if tier == "close" else {}
+        profiles = column_profiles(data_rows(rows, header_row), entries)
+        proposals = [
+            replace(p, strong=is_strong(p.target, profiles[p.entry].kind, tier, missing))
+            if p.needs_confirmation and p.target else p
+            for p in propose(entries, headers, mapping, _header_dictionary(conn, client_id))
+        ]
+        country = conn.execute("select country from app.clients where id = %s", (client_id,)).fetchone()[0]
+        pending = PendingMatch(country, rows, header_row, tier, mapping, proposals, missing, profiles)
+        if tier == "exact":
+            _insert_match(conn, cipher, client_id, upload_id, round_no, pending)
+            _use_mapping(conn, client_id, upload_id, round_no, mapping.mapping_id, mapping.version)
+            record_status(conn, client_id, upload_id, round_no, "checking")
+            return None
+        if all(p.target for p in proposals):
+            _insert_match(conn, cipher, client_id, upload_id, round_no, pending)
+            record_status(conn, client_id, upload_id, round_no, "awaiting_mapping")
+            return None
+        return pending
+
+
+def _store_model_match(client_id: str, upload_id: UUID, round_no: int, pending: PendingMatch, call: ModelCall) -> None:
+    """Transaction 2: stores the call, then the match, unless another delivery of the job matched the round first."""
+    with client_transaction(client_id) as conn:
+        _lock_round(conn, upload_id, round_no)
+        cipher = client_cipher(conn, client_id)
+        # Before the status check, so a repeated or failed call is still on record.
+        conn.execute(
+            "insert into app.model_calls (call_id, upload_id, round, client_id, model, outcome, payload)"
+            " values (%s, %s, %s, %s, %s, %s, %s)",
+            (
+                uuid4(), upload_id, round_no, client_id, call.model, call.outcome,
+                seal_json(cipher, {
+                    "messages": call.messages, "raw": call.raw, "error": call.error, "answers": call.answers,
+                    "reasons": call.reasons,
+                }),
+            ),
+        )
+        logger.info(
+            "model call upload_id=%s round=%s model=%s outcome=%s error=%s columns=%s",
+            upload_id, round_no, call.model, call.outcome, call.error, len(call.answers),
+        )
+        if latest_status(conn, upload_id, round_no) not in MATCHABLE:
+            return
+        proposals = [_with_answer(proposal, call, pending) for proposal in pending.proposals]
+        _insert_match(conn, cipher, client_id, upload_id, round_no, replace(pending, proposals=proposals))
+        record_status(conn, client_id, upload_id, round_no, "awaiting_mapping")
+
+
+def _with_answer(proposal: Proposal, call: ModelCall, pending: PendingMatch) -> Proposal:
+    if proposal.entry not in call.answers:
+        return proposal
+    target, reason = call.answers[proposal.entry], call.reasons.get(proposal.entry)
+    if target is None:
+        return replace(proposal, reason=reason)
+    strong = is_strong(target, pending.profiles[proposal.entry].kind, pending.tier, pending.missing)
+    return replace(proposal, target=target, source="model", reason=reason, strong=strong)
+
+
+def _insert_match(
+    conn: psycopg.Connection, cipher: Fernet, client_id: str, upload_id: UUID, round_no: int, pending: PendingMatch
+) -> None:
+    mapping = pending.mapping
+    conn.execute(
+        "insert into app.round_matches (upload_id, round, client_id, tier, mapping_id, mapping_version, payload)"
+        " values (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            upload_id, round_no, client_id, pending.tier,
+            mapping.mapping_id if mapping else None, mapping.version if mapping else None,
+            seal_json(cipher, {
+                "header_row": pending.header_row, "proposals": [asdict(p) for p in pending.proposals],
+                "missing": pending.missing,
+                "profiles": {entry: asdict(profile) for entry, profile in pending.profiles.items()},
+            }),
+        ),
+    )
 
 
 def _mark_unreadable(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, reason: str) -> None:

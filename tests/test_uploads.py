@@ -1,7 +1,10 @@
+import json
 import logging
 from datetime import date
 from uuid import UUID, uuid4
 
+import httpx2
+import openai
 import psycopg
 import pytest
 
@@ -228,3 +231,107 @@ def test_file_without_any_header_text_is_unreadable():
     match_round(upload_id, 1)
     with client_transaction("co-andes") as conn:
         assert latest_status(conn, upload_id, 1) == "unreadable"
+
+
+# --- The model in the matching job (plan 3, Task 4) ---
+
+def model_calls(upload_id):
+    with owner_connect() as conn:
+        return conn.execute(
+            "select model, outcome from app.model_calls where upload_id = %s order by created_at", (upload_id,)
+        ).fetchall()
+
+
+def test_model_proposals_reach_the_mapping(model):
+    model.answers = {"Retribuzione lorda": "base_salary"}
+    upload_id = upload_demo_file("it-lumen")
+    match_round(upload_id, 1)
+    with client_transaction("it-lumen") as conn:
+        assert latest_status(conn, upload_id, 1) == "awaiting_mapping"
+        proposals = {p.header: p for p in round_match(conn, upload_id, 1).proposals}
+    salary = proposals["Retribuzione lorda"]
+    assert (salary.target, salary.source, salary.reason, salary.strong, salary.needs_confirmation) == (
+        "base_salary", "model", "fake", True, True,
+    )
+    assert (proposals["Codice fiscale"].source, proposals["Codice fiscale"].strong) == ("dictionary", True)
+    assert model_calls(upload_id) == [("test/fast-fake", "answered")]
+
+
+def test_no_model_call_when_code_resolves_every_column(model):
+    known = new_upload(data="Código empleado;Nombres;Apellidos\nEMP0001;Ana;Gómez\n".encode())
+    match_round(known, 1)
+    first, decisions = awaiting()
+    confirm(first, decisions)
+    second = upload_demo_file("it-lumen", date(2027, 1, 1))
+    match_round(second, 1)
+    assert len(model.calls) == 1  # the first it-lumen file only; the known file and the exact match need no model
+    with client_transaction("co-andes") as conn:
+        assert latest_status(conn, known, 1) == "awaiting_mapping"
+
+
+def test_failed_model_call_still_reaches_awaiting_mapping(model, caplog):
+    caplog.set_level(logging.INFO)
+    model.error = openai.APIConnectionError(request=httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions"))
+    upload_id = upload_demo_file("it-lumen")
+    match_round(upload_id, 1)
+    with client_transaction("it-lumen") as conn:
+        assert latest_status(conn, upload_id, 1) == "awaiting_mapping"
+        assert {p.header: p.target for p in round_match(conn, upload_id, 1).proposals}["Retribuzione lorda"] is None
+    assert model_calls(upload_id) == [("test/fast", "failed")]
+    assert f"model call upload_id={upload_id} round=1 model=test/fast outcome=failed error=APIConnectionError" in caplog.text
+    assert "Retribuzione" not in caplog.text
+
+
+def test_missing_model_setting_still_reaches_awaiting_mapping(monkeypatch):
+    # A KeyError after transaction 1 left the round in `received` with no call row (final review I1).
+    monkeypatch.delenv("OPENROUTER_FAST_MODEL")
+    upload_id = upload_demo_file("it-lumen")
+    match_round(upload_id, 1)
+    with client_transaction("it-lumen") as conn:
+        assert latest_status(conn, upload_id, 1) == "awaiting_mapping"
+    assert len(model_calls(upload_id)) == 1
+
+
+def test_second_delivery_during_the_model_call_writes_one_match(model):
+    # A job that holds the round lock during the call makes this test hang: the second job waits for the lock.
+    upload_id = upload_demo_file("it-lumen")
+    model.during_call = lambda: match_round(upload_id, 1)
+    match_round(upload_id, 1)
+    with owner_connect() as conn:
+        assert conn.execute(
+            "select count(*) from app.round_matches where upload_id = %s", (upload_id,)
+        ).fetchone() == (1,)
+        assert conn.execute(
+            "select status from app.upload_events where upload_id = %s order by created_at", (upload_id,)
+        ).fetchall() == [("received",), ("awaiting_mapping",)]
+    assert len(model_calls(upload_id)) == 2
+
+
+def test_confirmation_is_refused_while_the_model_runs(model):
+    upload_id = upload_demo_file("it-lumen")
+    refused = []
+
+    def confirm_now():
+        with pytest.raises(RoundStateConflict), client_transaction("it-lumen") as conn:
+            confirm_mapping(conn, "it-lumen", upload_id, 1, "ana", {})
+        refused.append(True)
+
+    model.during_call = confirm_now
+    match_round(upload_id, 1)
+    assert refused == [True]
+
+
+@pytest.mark.parametrize("client_id", ["co-andes", "it-lumen"])
+def test_no_cell_value_reaches_the_model(model, monkeypatch, client_id):
+    # Design 9.2 step 4 and 9.6. Without the dictionary, every column of the demo file goes to the model.
+    monkeypatch.setattr("payrollpilot.uploads._header_dictionary", lambda conn, client: {})
+    upload_id = upload_demo_file(client_id)
+    match_round(upload_id, 1)
+    sent = "\n".join(message["content"] for _, messages in model.calls for message in messages)
+    assert len(json.loads(model.calls[0][1][1]["content"])["columns"]) == 10
+    employees = employees_of(client_id)
+    fields = ("employee_id", "first_name", "last_name", "national_id", "bank_account", "base_salary", "start_date")
+    values = {row[field] for row in employees for field in fields}
+    values |= {str(float(row["base_salary"])) for row in employees}  # as openpyxl reads a typed cell
+    values |= {date.fromisoformat(row["start_date"]).strftime("%d/%m/%Y") for row in employees}  # as the CSV writes it
+    assert sorted(value for value in values if value in sent) == []

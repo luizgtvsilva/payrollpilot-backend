@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from uuid import UUID
 
+from payrollpilot.fields import IGNORE, fits
+
 Cell = str | int | float | date | datetime | None
 
 # Starting values, tuned later with the test set (design 6.2, decision 41).
@@ -33,8 +35,10 @@ class Proposal:
     entry: str
     header: str
     target: str | None
-    source: str | None  # "saved", "dictionary" or None
+    source: str | None  # "saved", "dictionary", "model" or None
     needs_confirmation: bool
+    reason: str | None = None  # the model's short reason, for the user
+    strong: bool = False  # pre-selected on the confirmation screen (is_strong)
 
 
 def clean_header(value: Cell) -> str:
@@ -122,3 +126,12 @@ def missing_columns(entries: list[str], mapping: SavedMapping) -> dict[str, str]
     """Columns of the saved mapping that the file no longer has, with their targets."""
     present = set(entries)
     return {entry: target for entry, target in mapping.columns.items() if entry not in present}
+
+
+def is_strong(target: str, kind: str, tier: str, missing: dict[str, str]) -> bool:
+    """How a proposal shows (design 6.5, O7, ruling R3): code signals decide, never the model's confidence. In a close
+    match, a new header that takes a missing column's target is the rename case. Every kind fits `ignore`, so no code
+    signal supports it: it is never strong."""
+    if target == IGNORE:
+        return False
+    return fits(target, kind) and (tier != "close" or not missing or target in missing.values())
