@@ -41,6 +41,8 @@ The design, the system design, the plans and the project log live in the Obsidia
 
 - Python 3.12, managed with `uv`. FastAPI for the API. Celery with Redis for background work.
 - Postgres through `psycopg`. `payrollpilot/schema.sql` rebuilds the database at start-up: no ORM, no migrations.
+- Rule rows live in `control.rules`, read-only for `pp_app`. The seed writes them, and the read path uses only rows
+  approved by a second user.
 - `cryptography` (Fernet) for a data key per client. `openpyxl` and `csv` for files. Pydantic for model answers.
 - Model port with an OpenRouter adapter through the `openai` SDK (`payrollpilot/openrouter.py`). No LangChain in the
   pipeline. The fast model comes from `OPENROUTER_FAST_MODEL`; `OPENROUTER_STRONG_MODEL` waits for escalation (plan 7).
@@ -69,6 +71,7 @@ The design, the system design, the plans and the project log live in the Obsidia
   (`masking.mask_cell`) only. Headers are not masked (design 5.6).
 - No model call inside a transaction or under the round lock: the matching job calls the model between its two
   transactions.
+- Checks never change a value. The check job logs counts only, never a value, a header or a message.
 - Tests never call OpenRouter: `tests/conftest.py` replaces `gateway.complete_json` with a fake and removes the key.
   Only the `worker` service holds `OPENROUTER_API_KEY`.
 

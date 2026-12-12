@@ -5,6 +5,7 @@ import os
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import date
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import psycopg
@@ -12,14 +13,17 @@ from cryptography.fernet import Fernet
 
 from payrollpilot.crypto import client_cipher, open_json, seal_json
 from payrollpilot.db import app_connect, client_transaction
-from payrollpilot.fields import DESCRIPTIONS, IGNORE, REQUIRED, TARGETS
+from payrollpilot.checks import in_band, median
+from payrollpilot.fields import DESCRIPTIONS, IGNORE, REQUIRED, STANDING_NUMERIC, TARGETS
 from payrollpilot.gateway import ModelCall, column_profiles, data_rows, resolve_with_model
 from payrollpilot.masking import ColumnProfile
 from payrollpilot.matching import (
     HEADER_SEARCH_ROWS, Cell, Proposal, SavedMapping, decide_tier, find_header_row, fingerprint_entries,
     has_header_text, is_strong, missing_columns, propose,
 )
+from payrollpilot.snapshot import approved_cycles, baseline_from
 from payrollpilot.tables import UnreadableFile, read_rows
+from payrollpilot.values import amount_text, parse
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,8 @@ class PendingMatch:
     proposals: list[Proposal]
     missing: dict[str, str]
     profiles: dict[str, ColumnProfile]
+    medians: dict[str, Decimal]  # entry -> median of its parsed values, number columns only
+    history_medians: dict[str, Decimal]  # standing numeric field -> median of its approved history
 
 
 class MappingRejected(Exception):
@@ -144,7 +150,7 @@ def confirm_mapping(
     conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, user: str, decisions: dict[str, str]
 ) -> tuple[UUID, int]:
     """Saves the kept columns plus the user's decisions as a new mapping version; the round moves to `checking`."""
-    _lock_round(conn, upload_id, round_no)
+    lock_round(conn, upload_id, round_no)
     _require_status(conn, upload_id, round_no, "awaiting_mapping")
     match = round_match(conn, upload_id, round_no)
     columns = {p.entry: p.target for p in match.proposals if not p.needs_confirmation} | decisions
@@ -175,9 +181,9 @@ def choose_header_row(
     conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, user: str, header_row: int
 ) -> None:
     """Records the user's header row (decision 41); the matching job runs again with it."""
-    _lock_round(conn, upload_id, round_no)
+    lock_round(conn, upload_id, round_no)
     _require_status(conn, upload_id, round_no, "awaiting_header_row")
-    rows = _round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
+    rows = round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
     if not 0 <= header_row < min(HEADER_SEARCH_ROWS, len(rows)):
         raise MappingRejected([f"row {header_row} is not one of the first rows of the file"])
     if not fingerprint_entries(rows[header_row]):
@@ -192,19 +198,19 @@ def choose_header_row(
 
 def first_rows(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int) -> list[list[str]]:
     """The first rows of the round's table as text, for the user who picks the header row."""
-    rows = _round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
+    rows = round_rows(conn, client_cipher(conn, client_id), upload_id, round_no)
     return [["" if cell is None else str(cell) for cell in row] for row in rows[:HEADER_SEARCH_ROWS]]
 
 
 def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingMatch | None:
     """Transaction 1: everything code decides. It writes the result, unless the model must still answer."""
     with client_transaction(client_id) as conn:
-        _lock_round(conn, upload_id, round_no)
+        lock_round(conn, upload_id, round_no)
         if latest_status(conn, upload_id, round_no) not in MATCHABLE:
             return None  # a repeated delivery: the round was already matched
         cipher = client_cipher(conn, client_id)
         try:
-            rows = _round_rows(conn, cipher, upload_id, round_no)
+            rows = round_rows(conn, cipher, upload_id, round_no)
         except UnreadableFile as error:
             _mark_unreadable(conn, client_id, upload_id, round_no, str(error))
             return None
@@ -230,7 +236,16 @@ def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingM
             for p in propose(entries, headers, mapping, _header_dictionary(conn, client_id))
         ]
         country = conn.execute("select country from app.clients where id = %s", (client_id,)).fetchone()[0]
-        pending = PendingMatch(country, rows, header_row, tier, mapping, proposals, missing, profiles)
+        medians = _column_medians(data_rows(rows, header_row), entries, profiles)
+        period = conn.execute("select period from app.uploads where upload_id = %s", (upload_id,)).fetchone()[0]
+        # ponytail: every match decrypts every approved row of the client, also on the exact tier and the
+        # dictionary-only path, which never read it. Upgrade: load only on the path that returns `pending`, or keep a per-field median
+        # per approved cycle.
+        history = baseline_from(approved_cycles(conn, cipher, client_id, period)).history
+        history_medians = {f: m for f in STANDING_NUMERIC if (m := median(history.get(f, []))) is not None}
+        pending = PendingMatch(
+            country, rows, header_row, tier, mapping, proposals, missing, profiles, medians, history_medians
+        )
         if tier == "exact":
             _insert_match(conn, cipher, client_id, upload_id, round_no, pending)
             _use_mapping(conn, client_id, upload_id, round_no, mapping.mapping_id, mapping.version)
@@ -243,10 +258,24 @@ def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingM
         return pending
 
 
+def _column_medians(
+    data: list[list[Cell]], entries: list[str], profiles: dict[str, ColumnProfile]
+) -> dict[str, Decimal]:
+    medians = {}
+    for index, entry in enumerate(entries):
+        if profiles[entry].kind != "number":
+            continue
+        parsed = [parse("money", row[index], profiles[entry].format) for row in data if index < len(row)]
+        found = median([p.value for p in parsed if p.ok and p.value is not None])
+        if found is not None:
+            medians[entry] = found
+    return medians
+
+
 def _store_model_match(client_id: str, upload_id: UUID, round_no: int, pending: PendingMatch, call: ModelCall) -> None:
     """Transaction 2: stores the call, then the match, unless another delivery of the job matched the round first."""
     with client_transaction(client_id) as conn:
-        _lock_round(conn, upload_id, round_no)
+        lock_round(conn, upload_id, round_no)
         cipher = client_cipher(conn, client_id)
         # Before the status check, so a repeated or failed call is still on record.
         conn.execute(
@@ -277,6 +306,13 @@ def _with_answer(proposal: Proposal, call: ModelCall, pending: PendingMatch) -> 
     target, reason = call.answers[proposal.entry], call.reasons.get(proposal.entry)
     if target is None:
         return replace(proposal, reason=reason)
+    usual, found = pending.history_medians.get(target), pending.medians.get(proposal.entry)
+    if usual is not None and found is not None and not in_band(found, usual):
+        reason = (
+            f"The values do not fit this client's history of {target}: "
+            f"median {amount_text(found)} against {amount_text(usual)}."
+        )
+        return replace(proposal, reason=reason)
     strong = is_strong(target, pending.profiles[proposal.entry].kind, pending.tier, pending.missing)
     return replace(proposal, target=target, source="model", reason=reason, strong=strong)
 
@@ -306,7 +342,7 @@ def _mark_unreadable(conn: psycopg.Connection, client_id: str, upload_id: UUID, 
     record_status(conn, client_id, upload_id, round_no, "unreadable")
 
 
-def _lock_round(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> None:
+def lock_round(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> None:
     # Serialises the job and the user's actions on one round. pp_app has no UPDATE right, so no SELECT ... FOR UPDATE.
     conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{upload_id}:{round_no}",))
 
@@ -317,7 +353,7 @@ def _require_status(conn: psycopg.Connection, upload_id: UUID, round_no: int, *a
         raise RoundStateConflict(status)
 
 
-def _round_rows(conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int) -> list[list[Cell]]:
+def round_rows(conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int) -> list[list[Cell]]:
     file_format, sheet, file = conn.execute(
         "select file_format, sheet, file from app.upload_rounds where upload_id = %s and round = %s",
         (upload_id, round_no),

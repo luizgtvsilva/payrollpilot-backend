@@ -1,9 +1,10 @@
 import re
+from datetime import date
 from decimal import Decimal
 
 import pytest
 
-from payrollpilot.synthetic import make_employees
+from payrollpilot.synthetic import make_employees, make_pay
 from payrollpilot.validators import codice_fiscale_check_char, iban_check_digits
 
 CODICE_FISCALE = re.compile(r"[A-Z]{6}\d{2}[ABCDEHLMPRST]\d{2}[A-Z]\d{3}[A-Z]")
@@ -49,3 +50,11 @@ def test_employee_ids_and_national_ids_are_unique(country):
     rows = make_employees(country, 200, seed=7)
     assert len({r["employee_id"] for r in rows}) == 200
     assert len({r["national_id"] for r in rows}) == 200
+
+
+def test_pay_differs_by_period_and_repeats_for_the_same_period():
+    ids = [f"EMP{n:04d}" for n in range(1, 21)]
+    assert make_pay("CO", ids, date(2026, 12, 1)) == make_pay("CO", ids, date(2026, 12, 1))
+    assert make_pay("CO", ids, date(2026, 12, 1)) != make_pay("CO", ids, date(2027, 1, 1))
+    amounts = [v for pay in make_pay("IT", ids, date(2026, 12, 1)).values() for v in pay.values()]
+    assert amounts and all(Decimal(a).as_tuple().exponent == -2 for a in amounts)

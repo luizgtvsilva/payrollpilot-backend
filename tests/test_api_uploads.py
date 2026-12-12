@@ -9,7 +9,7 @@ from openpyxl import Workbook
 from payrollpilot.api import app
 from payrollpilot.demo_files import payroll_file
 from payrollpilot.fields import DESCRIPTIONS
-from payrollpilot.seed import employees_of
+from payrollpilot.seed import cycle_rows, employees_of
 from payrollpilot.tables import MAX_UPLOAD_BYTES
 
 pytestmark = pytest.mark.usefixtures("fresh_db")
@@ -47,7 +47,7 @@ def test_upload_returns_202_and_the_status_follows_the_job():
     assert response.json()["status"] == "received"
     assert status(upload_id).json() == {
         "upload_id": upload_id, "client_id": "it-lumen", "period": "2026-12", "round": 1,
-        "status": "awaiting_mapping", "tier": "new",
+        "status": "awaiting_mapping", "tier": "new", "findings": None,
     }
 
 
@@ -56,7 +56,7 @@ def test_cycle_two_is_an_exact_match():
     confirmed = confirm_proposals(first)
     assert confirmed.status_code == 200 and confirmed.json()["status"] == "checking"
     second = post_upload("it-lumen", *demo("it-lumen", date(2027, 1, 1)), period="2027-01").json()["upload_id"]
-    assert (status(second).json()["tier"], status(second).json()["status"]) == ("exact", "checking")
+    assert (status(second).json()["tier"], status(second).json()["status"]) == ("exact", "in_review")
 
 
 def test_mapping_view_shows_proposals_and_targets():
@@ -132,3 +132,22 @@ def test_mapping_view_shows_model_proposals_profiles_and_descriptions(model):
     profile = salary["profile"]
     assert (profile["kind"], profile["format"], profile["length"]) == ("number", "whole numbers", [7, 7])
     assert view["targets"]["base_salary"] == DESCRIPTIONS["base_salary"]
+
+
+def test_findings_view_groups_findings_with_messages():
+    rows = cycle_rows("co-andes", date(2026, 12, 1))
+    rows[2] = rows[2] | {"base_salary": str(int(rows[2]["base_salary"]) * 10)}
+    data, file_format = payroll_file("co-andes", rows, date(2026, 12, 1))
+    upload_id = post_upload("co-andes", data, f"co-andes.{file_format}").json()["upload_id"]
+    assert confirm_proposals(upload_id).status_code == 200
+    assert status(upload_id).json()["findings"] == {"blocking": 0, "awaiting_approval": 0, "warning": 2}
+    view = api.get(f"/uploads/{upload_id}/findings", headers=ANA).json()
+    assert {(g["check"], len(g["items"])) for g in view["groups"]} == {("change_above", 1), ("outside_history", 1)}
+    assert all(g["items"][0]["message"].startswith("Ret. mensual ") for g in view["groups"])
+
+
+def test_findings_before_the_checks_is_a_conflict():
+    data, filename = demo("co-andes")
+    upload_id = post_upload("co-andes", data, filename).json()["upload_id"]
+    assert status(upload_id).json()["status"] == "awaiting_mapping"
+    assert api.get(f"/uploads/{upload_id}/findings", headers=ANA).status_code == 409

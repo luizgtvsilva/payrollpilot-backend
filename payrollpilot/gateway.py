@@ -114,9 +114,9 @@ def resolve_with_model(
 
 
 def _column(proposal: Proposal, index: int, data: list[list[Cell]], profile: ColumnProfile, small: bool) -> dict:
-    # ponytail: headers are not masked (design 5.6). A file without a header row whose first data row has 3 or more
-    # text cells sends that row's cells here as headers; the upgrade is a user check of a detected header row before a
-    # client's first model call.
+    # ponytail: headers are not masked (design 5.6). A data row wins header detection when the header row has more
+    # blank or non-text cells than that data row has non-text cells; its cells then go to the model as headers. The
+    # upgrade is a user check of a detected header row before a client's first model call.
     # The ID is the column's index: an entry holds the whole cleaned header, which has no length limit.
     column = {"column": str(index), "header": proposal.header[:MAX_TEXT_CHARS]}
     if small:

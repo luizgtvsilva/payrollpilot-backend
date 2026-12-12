@@ -59,7 +59,7 @@ def is_text_cell(value: Cell) -> bool:
 
 def fingerprint_entries(header_cells: list[Cell]) -> list[str]:
     """One entry per column: the cleaned header, plus `@<index>` when the same name appears more than once."""
-    # ponytail: columns after the last header are not read; plan 4 can flag data without a header.
+    # ponytail: columns after the last header are not read, so data without a header is not flagged.
     names = [clean_header(cell) for cell in header_cells]
     while names and not names[-1]:
         names.pop()
@@ -99,7 +99,7 @@ def decide_tier(entries: list[str], saved: list[SavedMapping]) -> tuple[str, Sav
     for mapping in saved:
         if set(mapping.columns) == set(entries):
             # ponytail: the newest of several identical mappings wins; uploader tie-break and user pick come with
-            # re-map (plan 4).
+            # re-map (plan 5).
             return "exact", mapping
     closest = max(saved, key=lambda mapping: overlap(entries, mapping))  # the newest on a tie
     if overlap(entries, closest) >= CLOSE_OVERLAP:

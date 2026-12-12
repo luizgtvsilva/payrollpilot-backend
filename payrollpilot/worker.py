@@ -5,6 +5,7 @@ from uuid import UUID
 
 from celery import Celery
 
+from payrollpilot.checking import check_round
 from payrollpilot.uploads import match_round
 
 # The broker URL is unset in tests, where tasks run eagerly inside the request.
@@ -19,3 +20,10 @@ celery.conf.update(
 @celery.task(name="match_round")
 def match_round_task(upload_id: str, round_no: int) -> None:
     match_round(UUID(upload_id), round_no)
+    # An exact match leaves the round in `checking`; any other round is a no-op here (check_round tests the status).
+    check_round(UUID(upload_id), round_no)
+
+
+@celery.task(name="check_round")
+def check_round_task(upload_id: str, round_no: int) -> None:
+    check_round(UUID(upload_id), round_no)

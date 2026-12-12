@@ -16,8 +16,10 @@ The design and the plans live outside this repository (see `CLAUDE.md`, "Where t
 6. Upload one, then poll `GET /uploads/<upload_id>` until the status changes:
    `curl -s -H 'X-User-Id: ana' -F period=2026-12 -F file=@demo-files/it-lumen-2026-12.xlsx localhost:8000/clients/it-lumen/uploads`
 7. Read the proposals at `GET /uploads/<upload_id>/mapping`, then confirm the changed columns at
-   `POST /uploads/<upload_id>/mapping/confirm`.
-8. Measure the mapping on the test set of header variants (calls the real model):
+   `POST /uploads/<upload_id>/mapping/confirm`. The status then goes to `checking`, and ends as `in_review`
+   (findings stored) or `check_failed` (the check job failed).
+8. Read the findings: `GET /uploads/<upload_id>/findings`.
+9. Measure the mapping on the test set of header variants (calls the real model):
    `uv run --env-file .env python -m payrollpilot.mapping_measures`
 
 ## Test
