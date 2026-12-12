@@ -328,10 +328,32 @@ def test_no_cell_value_reaches_the_model(model, monkeypatch, client_id):
     upload_id = upload_demo_file(client_id)
     match_round(upload_id, 1)
     sent = "\n".join(message["content"] for _, messages in model.calls for message in messages)
-    assert len(json.loads(model.calls[0][1][1]["content"])["columns"]) == 10
+    assert len(json.loads(model.calls[0][1][1]["content"])["columns"]) == 12  # the demo file has the bonus and overtime columns, empty
     employees = employees_of(client_id)
     fields = ("employee_id", "first_name", "last_name", "national_id", "bank_account", "base_salary", "start_date")
     values = {row[field] for row in employees for field in fields}
     values |= {str(float(row["base_salary"])) for row in employees}  # as openpyxl reads a typed cell
     values |= {date.fromisoformat(row["start_date"]).strftime("%d/%m/%Y") for row in employees}  # as the CSV writes it
     assert sorted(value for value in values if value in sent) == []
+
+
+def test_a_model_answer_outside_the_history_band_stays_unknown(model):
+    model.answers = {"Retribuzione lorda": "base_salary"}
+    rows = [r | {"base_salary": str(round(float(r["base_salary"]) / 1000, 2))} for r in employees_of("it-lumen")]
+    data, file_format = payroll_file("it-lumen", rows, date(2026, 12, 1))
+    with client_transaction("it-lumen") as conn:
+        upload_id = create_upload(conn, "it-lumen", date(2026, 12, 1), "ana", file_format, None, data)
+    match_round(upload_id, 1)
+    with client_transaction("it-lumen") as conn:
+        salary = {p.header: p for p in round_match(conn, upload_id, 1).proposals}["Retribuzione lorda"]
+    assert salary.target is None
+    assert salary.reason.startswith("The values do not fit this client's history of base_salary: median ")
+
+
+def test_a_model_answer_inside_the_band_stays_a_proposal(model):
+    model.answers = {"Retribuzione lorda": "base_salary"}
+    upload_id = upload_demo_file("it-lumen")
+    match_round(upload_id, 1)
+    with client_transaction("it-lumen") as conn:
+        salary = {p.header: p for p in round_match(conn, upload_id, 1).proposals}["Retribuzione lorda"]
+    assert (salary.target, salary.source) == ("base_salary", "model")

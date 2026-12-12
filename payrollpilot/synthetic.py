@@ -75,3 +75,19 @@ def _italian_fields(rng: random.Random) -> dict[str, str]:
         "collective_agreement": "CCNL Commercio",
         "level": rng.choice(["2", "3", "4", "5"]),
     }
+
+
+def make_pay(country: str, employee_ids: list[str], period: date) -> dict[str, dict[str, str]]:
+    """This-cycle bonus and overtime for about a quarter of the employees each. The amounts differ by period."""
+    rng = random.Random(f"{country}:{period.isoformat()}")
+    pay: dict[str, dict[str, str]] = {}
+    for employee_id in employee_ids:
+        for field in ("bonus", "overtime"):
+            if rng.random() < 0.25:
+                if country == "CO":
+                    amount = str(rng.randrange(50, 601) * 1000)
+                else:
+                    cents = rng.randrange(5000, 60001)
+                    amount = f"{cents // 100}.{cents % 100:02d}"
+                pay.setdefault(employee_id, {})[field] = amount
+    return pay

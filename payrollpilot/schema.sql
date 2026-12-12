@@ -32,6 +32,26 @@ create table app.user_clients (
 );
 grant select on app.clients, app.users, app.user_clients to pp_app;
 
+-- Rule rows (design 7.2): values only, never logic. One row per version, never updated.
+create table control.rules (
+    rule_id uuid primary key,
+    country char(2) not null,
+    check_name text not null,
+    params jsonb not null,
+    scope jsonb,              -- null: every client of the country; {"client_id"} or {"collective_agreement", "level"}
+    effective_from date not null,
+    effective_to date,        -- exclusive; null: open
+    created_by text not null references app.users,
+    created_at timestamptz not null default now()
+);
+create table control.rule_approvals (
+    rule_id uuid not null references control.rules,
+    approved_by text not null references app.users,
+    approved_at timestamptz not null default now(),
+    primary key (rule_id, approved_by)
+);
+grant select on control.rules, control.rule_approvals to pp_app;
+
 -- Client-owned: append-only for pp_app, isolated by client.
 create table app.client_keys (
     client_id text primary key references app.clients,
@@ -96,7 +116,7 @@ create table app.upload_events (
     round int not null,
     client_id text not null,
     status text not null check (status in
-        ('received', 'unreadable', 'awaiting_header_row', 'header_row_chosen', 'awaiting_mapping', 'checking')),
+        ('received', 'unreadable', 'awaiting_header_row', 'header_row_chosen', 'awaiting_mapping', 'checking', 'in_review', 'check_failed')),
     created_at timestamptz not null default clock_timestamp(),
     foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
 );
@@ -161,8 +181,22 @@ create table app.model_calls (
     created_at timestamptz not null default now(),
     foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
 );
+-- The findings of one round under one mapping version (plan 4). No UPDATE: a repeated job inserts nothing.
+create table app.round_checks (
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    mapping_id uuid not null,
+    mapping_version int not null,
+    payload bytea not null,  -- Fernet token: findings (with ids) and the field headers
+    created_at timestamptz not null default now(),
+    primary key (upload_id, round, mapping_id, mapping_version),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id),
+    foreign key (mapping_id, mapping_version, client_id)
+        references app.mapping_versions (mapping_id, version, client_id)
+);
 grant select, insert on app.uploads, app.upload_rounds, app.upload_events, app.header_row_choices,
-    app.round_matches, app.mapping_versions, app.round_mappings, app.model_calls to pp_app;
+    app.round_matches, app.mapping_versions, app.round_mappings, app.model_calls, app.round_checks to pp_app;
 
 alter table app.uploads enable row level security;
 create policy client_isolation on app.uploads
@@ -201,5 +235,10 @@ create policy client_isolation on app.round_mappings
 
 alter table app.model_calls enable row level security;
 create policy client_isolation on app.model_calls
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.round_checks enable row level security;
+create policy client_isolation on app.round_checks
     using (client_id = current_setting('pp.client_id', true))
     with check (client_id = current_setting('pp.client_id', true));

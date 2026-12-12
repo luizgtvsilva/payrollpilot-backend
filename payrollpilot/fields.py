@@ -9,7 +9,7 @@ TARGETS = FIELDS + (IGNORE,)
 REQUIRED = ("employee_id",)  # without it the snapshot has no key; country rule rows add more in plan 4
 
 # The column kinds (masking.cell_kind) each target accepts. They validate model answers (catalogue row 6);
-# the value checks per field come with plan 4.
+# `FIELD_TYPES` drives the value checks (plan 4).
 KINDS = ("empty", "number", "date", "text")
 TEXT = frozenset({"text"})
 TEXT_OR_NUMBER = frozenset({"text", "number"})
@@ -22,6 +22,16 @@ ACCEPTS = {
     "bonus": NUMBER, "overtime": NUMBER, "expenses": NUMBER, "effective_date": DATE,
     IGNORE: frozenset(KINDS),
 }
+
+FIELD_TYPES = {
+    "employee_id": "id", "national_id": "id", "bank_account": "id", "bank_code": "id",
+    "first_name": "text", "last_name": "text", "bank_account_type": "text", "collective_agreement": "text",
+    "level": "text", "start_date": "date", "effective_date": "date",
+    "base_salary": "money", "bonus": "money", "overtime": "money", "expenses": "money", "weekly_hours": "hours",
+}
+THIS_CYCLE = frozenset({"bonus", "overtime", "expenses"})
+STANDING = frozenset(FIELDS) - THIS_CYCLE - {"employee_id", "effective_date"}
+STANDING_NUMERIC = frozenset({"base_salary", "weekly_hours"})
 
 # What the model reads about each target.
 DESCRIPTIONS = {

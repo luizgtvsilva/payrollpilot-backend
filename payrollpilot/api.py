@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -11,14 +12,17 @@ from fastapi.responses import JSONResponse
 from psycopg.rows import class_row
 from pydantic import BaseModel, Field
 
+from payrollpilot.checking import round_findings
+from payrollpilot.checks import SEVERITY_ORDER, Finding, groups
 from payrollpilot.db import app_connect, client_transaction
 from payrollpilot.fields import DESCRIPTIONS, TARGETS
+from payrollpilot.messages import message
 from payrollpilot.tables import MAX_UPLOAD_BYTES, UnreadableFile, sheet_names
 from payrollpilot.uploads import (
     MappingRejected, RoundStateConflict, choose_header_row, client_of_upload, confirm_mapping, create_upload,
     first_rows, latest_status, round_match,
 )
-from payrollpilot.worker import match_round_task
+from payrollpilot.worker import check_round_task, match_round_task
 
 # INFO, so every key unwrap shows in the container log (design 5.6). Uvicorn configures only its own loggers.
 # Plan 6 replaces this with OpenTelemetry.
@@ -40,6 +44,7 @@ class UploadStatus(BaseModel):
     round: int
     status: str | None
     tier: str | None  # None before the round is matched
+    findings: dict[str, int] | None  # counts by severity of the latest round; None before the checks
 
 
 class MappingColumn(BaseModel):
@@ -71,6 +76,29 @@ class MappingConfirmed(BaseModel):
     mapping_id: UUID
     version: int
     status: str
+
+
+class FindingItem(BaseModel):
+    id: str
+    level: str
+    row: int | None
+    employee_id: str | None
+    message: str
+
+
+class FindingGroupView(BaseModel):
+    check: str
+    field: str | None
+    severity: str
+    direction: str | None
+    amount: str | None
+    items: list[FindingItem]
+
+
+class FindingsView(BaseModel):
+    round: int
+    mapping_version: int
+    groups: list[FindingGroupView]
 
 
 class HeaderRowChoice(BaseModel):
@@ -196,6 +224,33 @@ def post_header_row(access: UploadAccess, user: CurrentUser, choice: HeaderRowCh
     return response
 
 
+@app.get("/uploads/{upload_id}/findings")
+def get_findings(access: UploadAccess) -> FindingsView:
+    client_id, upload_id = access
+    with client_transaction(client_id) as conn:
+        round_no = _latest_round(conn, upload_id)
+        stored = round_findings(conn, client_id, upload_id, round_no)
+        if stored is None:
+            raise RoundStateConflict(latest_status(conn, upload_id, round_no))
+    return FindingsView(
+        round=round_no, mapping_version=stored.mapping_version,
+        groups=[
+            FindingGroupView(
+                check=g.check, field=g.field, severity=g.severity, direction=g.direction,
+                amount=format(g.amount, "f") if g.amount else None,
+                items=[
+                    FindingItem(
+                        id=f.id, level=f.level, row=f.row, employee_id=f.employee_id,
+                        message=message(f, stored.headers),
+                    )
+                    for f in g.findings
+                ],
+            )
+            for g in groups(stored.findings)
+        ],
+    )
+
+
 @app.get("/uploads/{upload_id}/mapping")
 def get_mapping(access: UploadAccess) -> MappingView:
     client_id, upload_id = access
@@ -219,6 +274,7 @@ def post_mapping_confirm(access: UploadAccess, user: CurrentUser, decision: Mapp
     with client_transaction(client_id) as conn:
         mapping_id, version = confirm_mapping(conn, client_id, upload_id, decision.round, user, decision.columns)
         status = latest_status(conn, upload_id, decision.round)
+    check_round_task.delay(str(upload_id), decision.round)  # after the commit, as for an upload
     return MappingConfirmed(mapping_id=mapping_id, version=version, status=status)
 
 
@@ -237,6 +293,11 @@ def _latest_round(conn: psycopg.Connection, upload_id: UUID) -> int:
     return conn.execute("select max(round) from app.upload_rounds where upload_id = %s", (upload_id,)).fetchone()[0]
 
 
+def _severity_counts(findings: list[Finding]) -> dict[str, int]:
+    counts = Counter(f.severity for f in findings)
+    return {severity: counts[severity] for severity in SEVERITY_ORDER}
+
+
 def _upload_status(conn: psycopg.Connection, upload_id: UUID) -> UploadStatus:
     client_id, period = conn.execute(
         "select client_id, period from app.uploads where upload_id = %s", (upload_id,)
@@ -245,7 +306,9 @@ def _upload_status(conn: psycopg.Connection, upload_id: UUID) -> UploadStatus:
     tier = conn.execute(
         "select tier from app.round_matches where upload_id = %s and round = %s", (upload_id, round_no)
     ).fetchone()
+    stored = round_findings(conn, client_id, upload_id, round_no)
     return UploadStatus(
         upload_id=upload_id, client_id=client_id, period=f"{period:%Y-%m}", round=round_no,
         status=latest_status(conn, upload_id, round_no), tier=tier[0] if tier else None,
+        findings=_severity_counts(stored.findings) if stored else None,
     )

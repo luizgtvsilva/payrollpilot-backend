@@ -38,6 +38,9 @@ PLAIN_COLUMNS = {
     # Plan 3: model calls. The messages and answers are in the payload.
     "app.model_calls.call_id", "app.model_calls.upload_id", "app.model_calls.round", "app.model_calls.client_id",
     "app.model_calls.model", "app.model_calls.outcome", "app.model_calls.created_at",
+    # Plan 4: stored findings. The findings and the field headers are in the payload.
+    "app.round_checks.upload_id", "app.round_checks.round", "app.round_checks.client_id",
+    "app.round_checks.mapping_id", "app.round_checks.mapping_version", "app.round_checks.created_at",
 }
 
 

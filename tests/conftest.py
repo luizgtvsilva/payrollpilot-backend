@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import date
 
 import pytest
 
@@ -62,3 +63,25 @@ def model(monkeypatch):
     fake = FakeModel()
     monkeypatch.setattr("payrollpilot.gateway.complete_json", fake)
     return fake
+
+
+@pytest.fixture
+def checked_upload():
+    """Uploads a file, matches it, confirms every open column (base_salary for unknowns) and runs the checks."""
+    from payrollpilot.checking import check_round
+    from payrollpilot.db import client_transaction
+    from payrollpilot.uploads import confirm_mapping, create_upload, match_round, round_match
+
+    def upload(client_id, data, file_format, period=date(2026, 12, 1)):
+        with client_transaction(client_id) as conn:
+            upload_id = create_upload(conn, client_id, period, "ana", file_format, None, data)
+        match_round(upload_id, 1)
+        with client_transaction(client_id) as conn:
+            proposals = round_match(conn, upload_id, 1).proposals
+            decisions = {p.entry: p.target or "base_salary" for p in proposals if p.needs_confirmation}
+            if decisions:
+                confirm_mapping(conn, client_id, upload_id, 1, "ana", decisions)
+        check_round(upload_id, 1)
+        return upload_id
+
+    return upload
