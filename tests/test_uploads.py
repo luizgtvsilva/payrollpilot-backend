@@ -62,10 +62,13 @@ def test_header_dictionary_is_seeded():
 # --- The matching job and the confirmation (plan 2, Task 4) ---
 
 from payrollpilot.demo_files import payroll_file  # noqa: E402
-from payrollpilot.seed import employees_of  # noqa: E402
+from payrollpilot.seed import cycle_rows, employees_of  # noqa: E402
 from payrollpilot.uploads import (  # noqa: E402
-    MappingRejected, RoundStateConflict, choose_header_row, confirm_mapping, match_round, round_match,
+    MappingRejected, RoundStateConflict, add_round, choose_header_row, confirm_mapping, latest_round, match_round,
+    round_match,
 )
+
+DEC = date(2026, 12, 1)
 
 
 def upload_demo_file(client_id, period=date(2026, 12, 1)) -> UUID:
@@ -357,3 +360,11 @@ def test_a_model_answer_inside_the_band_stays_a_proposal(model):
     with client_transaction("it-lumen") as conn:
         salary = {p.header: p for p in round_match(conn, upload_id, 1).proposals}["Retribuzione lorda"]
     assert (salary.target, salary.source) == ("base_salary", "model")
+
+
+def test_rounds_follow_each_other():
+    data, file_format = payroll_file("co-andes", cycle_rows("co-andes", DEC), DEC)
+    with client_transaction("co-andes") as conn:
+        upload_id = create_upload(conn, "co-andes", DEC, "ana", file_format, None, data)
+        assert [add_round(conn, "co-andes", upload_id, "ana", file_format, None, data) for _ in range(2)] == [2, 3]
+        assert (latest_round(conn, upload_id), latest_status(conn, upload_id, 3)) == (3, "received")

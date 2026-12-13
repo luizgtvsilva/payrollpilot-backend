@@ -1,7 +1,7 @@
 import pytest
 
 from payrollpilot.checks import SEVERITY, Finding
-from payrollpilot.messages import COLUMN_TEXTS, PROBLEMS, ROW_TEXTS, message
+from payrollpilot.messages import COLUMN_TEXTS, PROBLEMS, ROW_TEXTS, message, suggestion_text
 
 HEADERS = {"base_salary": "Ret. mensual", "bank_account": "Número de cuenta", "start_date": "Fecha de ingreso",
            "national_id": "Cédula", "employee_id": "Código empleado"}
@@ -61,3 +61,32 @@ def test_every_check_has_a_template():
     assert set(SEVERITY) == set(ROW_TEXTS) | set(COLUMN_TEXTS)
     # every row check can fold into a column issue, except the file-level one
     assert set(ROW_TEXTS) - {"same_as_last_cycle"} <= set(PROBLEMS) | set(COLUMN_TEXTS)
+
+
+@pytest.mark.parametrize("suggestion, text", [
+    ({"kind": "scaled_power_of_10", "period": "2026-12-01", "detail": "0.1", "value": "7,957,000"},
+     "Same as December 2026: the value was 10 times too large. Suggested value: 7,957,000."),
+    ({"kind": "scaled_power_of_10", "period": "2027-03-01", "detail": "100"},
+     "Same as March 2027: the value was 100 times too small."),
+    ({"kind": "day_month_swapped", "period": "2026-12-01", "value": "2020-03-12"},
+     "Same as December 2026: the day and the month were swapped. Suggested value: 2020-03-12."),
+    ({"kind": "moved_column", "period": "2026-12-01", "detail": "bonus"},
+     "Same as December 2026: the value belonged in Bonificación."),
+    ({"kind": "digits_swapped", "period": "2026-12-01"}, "Same as December 2026: two digits were swapped."),
+    ({"kind": "other", "period": "2026-12-01"}, "Same as December 2026: the value was corrected by hand."),
+])
+def test_suggestion_texts(suggestion, text):
+    assert suggestion_text(suggestion, {"bonus": "Bonificación"}) == text
+
+
+def test_the_copy_note_texts():
+    from payrollpilot.messages import cell_note, column_note, leaver_note
+
+    assert cell_note(["a", "b"], None) == (
+        "a\n\nb\n\nTo fix it, edit the cell. To keep the value, leave it and write why after 'Reason:'.\nReason: "
+    )
+    assert cell_note(["a"], "why").endswith("\nReason: why")
+    assert column_note(["a"]) == "a\n\nFix the column in the file, or re-map the column in PayrollPilot."
+    assert leaver_note("a") == (
+        "a\n\nIf this person left, delete this row. If the row stays, the person stays employed.\nReason: "
+    )

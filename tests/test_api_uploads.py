@@ -151,3 +151,59 @@ def test_findings_before_the_checks_is_a_conflict():
     upload_id = post_upload("co-andes", data, filename).json()["upload_id"]
     assert status(upload_id).json()["status"] == "awaiting_mapping"
     assert api.get(f"/uploads/{upload_id}/findings", headers=ANA).status_code == 409
+
+
+def test_a_new_round_of_the_same_file_is_an_exact_match():
+    upload_id = post_upload("it-lumen", *demo("it-lumen")).json()["upload_id"]
+    confirm_proposals(upload_id)
+    data, filename = demo("it-lumen")
+    response = api.post(f"/uploads/{upload_id}/rounds", headers=ANA, files={"file": (filename, data)})
+    assert (response.status_code, response.json()["round"]) == (202, 2)
+    view = status(upload_id).json()
+    assert (view["round"], view["tier"], view["status"]) == (2, "exact", "in_review")
+
+
+def test_an_upload_for_an_approved_period_is_refused():
+    for period in ("2026-11", "2026-10"):
+        response = post_upload("it-lumen", *demo("it-lumen"), period=period)
+        assert response.status_code == 409
+        assert response.json()["detail"] == f"the period {period} is at or before the last approved cycle, 2026-11"
+
+
+def test_a_new_round_needs_access_and_a_file_the_api_accepts():
+    upload_id = post_upload("it-lumen", *demo("it-lumen")).json()["upload_id"]
+    rounds = f"/uploads/{upload_id}/rounds"
+    assert api.post(rounds, headers=BRUNO, files={"file": ("f.csv", b"a;b\n")}).status_code == 403
+    assert api.post(rounds, headers=ANA, files={"file": ("f.pdf", b"x")}).status_code == 415
+
+
+def remap(upload_id, columns, round_no=1):
+    return api.post(f"/uploads/{upload_id}/mapping/remap", headers=ANA, json={"round": round_no, "columns": columns})
+
+
+def test_remap_saves_the_next_version_and_checks_again(model):
+    model.answers = {"Ret. mensual": "ignore"}
+    upload_id = post_upload("co-andes", *demo("co-andes")).json()["upload_id"]
+    confirm_proposals(upload_id)  # "Ret. mensual" -> ignore: Colombia needs a base_salary column
+    checks = {g["check"] for g in api.get(f"/uploads/{upload_id}/findings", headers=ANA).json()["groups"]}
+    assert "required_column" in checks
+    response = remap(upload_id, {"ret mensual": "base_salary"})
+    assert (response.status_code, response.json()["version"], response.json()["status"]) == (200, 2, "checking")
+    findings = api.get(f"/uploads/{upload_id}/findings", headers=ANA).json()
+    assert (findings["mapping_version"], findings["groups"]) == (2, [])
+    assert api.get(f"/uploads/{upload_id}/mapping", headers=ANA).json()["confirmed"]["ret mensual"] == "base_salary"
+    second = post_upload("co-andes", *demo("co-andes", date(2027, 1, 1)), period="2027-01").json()["upload_id"]
+    assert status(second).json()["tier"] == "exact"
+    assert api.get(f"/uploads/{second}/findings", headers=ANA).json()["mapping_version"] == 2
+
+
+def test_remap_refusals():
+    upload_id = post_upload("co-andes", *demo("co-andes")).json()["upload_id"]
+    assert remap(upload_id, {"nombres": "ignore"}).status_code == 409  # awaiting_mapping
+    confirm_proposals(upload_id)
+    assert remap(upload_id, {"nope": "bonus"}).status_code == 422  # not a column of the file
+    assert remap(upload_id, {"nombres": "last_name"}).status_code == 422  # used twice
+    assert remap(upload_id, {"codigo empleado": "ignore"}).status_code == 422  # no employee_id
+    assert remap(upload_id, {"nombres": "first_name"}).status_code == 422  # no change
+    response = remap(upload_id, {"nombres": "ignore"}, round_no=2)
+    assert (response.status_code, response.json()["detail"]) == (409, "round 2 is not the latest round")

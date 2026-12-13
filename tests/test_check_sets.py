@@ -1,11 +1,14 @@
 from datetime import date
 
+import pytest
+
 from payrollpilot.checking import round_findings
 from payrollpilot.db import client_transaction
 from payrollpilot.demo_files import payroll_file
 from payrollpilot.seed import cycle_rows
 from payrollpilot.synthetic import make_employees
 
+pytestmark = pytest.mark.usefixtures("fresh_db")
 DEC = date(2026, 12, 1)
 
 

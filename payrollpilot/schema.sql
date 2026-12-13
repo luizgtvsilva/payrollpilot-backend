@@ -116,7 +116,8 @@ create table app.upload_events (
     round int not null,
     client_id text not null,
     status text not null check (status in
-        ('received', 'unreadable', 'awaiting_header_row', 'header_row_chosen', 'awaiting_mapping', 'checking', 'in_review', 'check_failed')),
+        ('received', 'unreadable', 'awaiting_header_row', 'header_row_chosen', 'awaiting_mapping', 'checking', 'in_review', 'check_failed',
+         'signed_off')),
     created_at timestamptz not null default clock_timestamp(),
     foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
 );
@@ -155,7 +156,7 @@ create table app.mapping_versions (
     unique (mapping_id, version, client_id),
     foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id)
 );
--- The mapping a round uses.
+-- The mapping a round uses. A re-map adds a row; the latest by created_at counts.
 create table app.round_mappings (
     upload_id uuid not null,
     round int not null,
@@ -163,7 +164,7 @@ create table app.round_mappings (
     mapping_id uuid not null,
     mapping_version int not null,
     created_at timestamptz not null default now(),
-    primary key (upload_id, round),
+    primary key (upload_id, round, mapping_id, mapping_version),
     foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id),
     foreign key (mapping_id, mapping_version, client_id)
         references app.mapping_versions (mapping_id, version, client_id)
@@ -188,15 +189,53 @@ create table app.round_checks (
     client_id text not null,
     mapping_id uuid not null,
     mapping_version int not null,
-    payload bytea not null,  -- Fernet token: findings (with ids) and the field headers
+    payload bytea not null,  -- Fernet token: findings (with ids), field headers, leaver lists, baseline period
     created_at timestamptz not null default now(),
     primary key (upload_id, round, mapping_id, mapping_version),
     foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id),
     foreign key (mapping_id, mapping_version, client_id)
         references app.mapping_versions (mapping_id, version, client_id)
 );
+-- One row per highlighted or changed cell of a later round (design 6.6), stored per mapping version of the round:
+-- a re-map adds a set. The job that writes the findings writes these too, so a repeated job inserts nothing.
+create table app.corrections (
+    correction_id uuid primary key,
+    upload_id uuid not null,
+    round int not null,
+    client_id text not null,
+    mapping_id uuid not null,
+    mapping_version int not null,
+    employee_id text not null,
+    field text,                       -- null: the whole row (a kept or removed row)
+    flagged_by_check text not null,   -- 'none' for a change outside the highlights
+    outcome text not null check (outcome in ('fixed', 'kept', 'removed')),
+    fix_kind text check (fix_kind in
+        ('moved_column', 'scaled_power_of_10', 'digits_swapped', 'day_month_swapped', 'other')),  -- null: not fixed
+    payload bytea not null,           -- Fernet token: original, new, reason, detail
+    created_at timestamptz not null default now(),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id),
+    foreign key (mapping_id, mapping_version, client_id)
+        references app.mapping_versions (mapping_id, version, client_id)
+);
+-- The explicit sign-off of one round under one mapping version (design 7.5). One per upload: the key refuses a second.
+create table app.sign_offs (
+    upload_id uuid primary key,
+    round int not null,
+    client_id text not null,
+    mapping_id uuid not null,
+    mapping_version int not null,
+    signed_by text not null references app.users,
+    open_warnings int not null,
+    kept_values int not null,
+    change_set bytea not null,  -- Fernet token: period, round, events
+    created_at timestamptz not null default now(),
+    foreign key (upload_id, round, client_id) references app.upload_rounds (upload_id, round, client_id),
+    foreign key (mapping_id, mapping_version, client_id)
+        references app.mapping_versions (mapping_id, version, client_id)
+);
 grant select, insert on app.uploads, app.upload_rounds, app.upload_events, app.header_row_choices,
-    app.round_matches, app.mapping_versions, app.round_mappings, app.model_calls, app.round_checks to pp_app;
+    app.round_matches, app.mapping_versions, app.round_mappings, app.model_calls, app.round_checks,
+    app.corrections, app.sign_offs to pp_app;
 
 alter table app.uploads enable row level security;
 create policy client_isolation on app.uploads
@@ -240,5 +279,15 @@ create policy client_isolation on app.model_calls
 
 alter table app.round_checks enable row level security;
 create policy client_isolation on app.round_checks
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.corrections enable row level security;
+create policy client_isolation on app.corrections
+    using (client_id = current_setting('pp.client_id', true))
+    with check (client_id = current_setting('pp.client_id', true));
+
+alter table app.sign_offs enable row level security;
+create policy client_isolation on app.sign_offs
     using (client_id = current_setting('pp.client_id', true))
     with check (client_id = current_setting('pp.client_id', true));

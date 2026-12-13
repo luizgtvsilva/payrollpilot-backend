@@ -11,6 +11,7 @@ from payrollpilot.demo_files import payroll_file
 from payrollpilot.seed import cycle_rows
 from payrollpilot.uploads import confirm_mapping, create_upload, latest_status, match_round, round_match
 
+pytestmark = pytest.mark.usefixtures("fresh_db")
 DEC = date(2026, 12, 1)
 
 

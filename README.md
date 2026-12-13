@@ -12,15 +12,28 @@ The design and the plans live outside this repository (see `CLAUDE.md`, "Where t
 3. Start everything: `docker compose up --build`. The `rebuild` service recreates the database with synthetic data
    on every start, then the API starts on http://localhost:8000/docs.
 4. Send the header `X-User-Id: ana` (access to both clients) or `X-User-Id: bruno` (access to `co-andes` only).
-5. Write demo files for both clients and two periods: `uv run python -m payrollpilot.demo_files demo-files`.
+5. Write the demo files (see "Demo files" below): `uv run python -m payrollpilot.demo_files demo-files`.
 6. Upload one, then poll `GET /uploads/<upload_id>` until the status changes:
    `curl -s -H 'X-User-Id: ana' -F period=2026-12 -F file=@demo-files/it-lumen-2026-12.xlsx localhost:8000/clients/it-lumen/uploads`
 7. Read the proposals at `GET /uploads/<upload_id>/mapping`, then confirm the changed columns at
    `POST /uploads/<upload_id>/mapping/confirm`. The status then goes to `checking`, and ends as `in_review`
    (findings stored) or `check_failed` (the check job failed).
 8. Read the findings: `GET /uploads/<upload_id>/findings`.
-9. Measure the mapping on the test set of header variants (calls the real model):
+9. Download the highlighted copy: `GET /uploads/<upload_id>/review-copy`.
+10. Fix the copy in Excel, keep values with a reason after `Reason:`, and delete the added-back row of a person who
+    left. Upload it: `POST /uploads/<upload_id>/rounds`.
+11. Read the round summary at `GET /uploads/<upload_id>/corrections`.
+12. Re-map a column: `POST /uploads/<upload_id>/mapping/remap`.
+13. Read the sign-off screen at `GET /uploads/<upload_id>/sign-off`, then sign off the round and mapping version that
+    it shows: `POST /uploads/<upload_id>/sign-off`.
+14. Read the change-set: `GET /uploads/<upload_id>/change-set`.
+15. Measure the mapping on the test set of header variants (calls the real model):
    `uv run --env-file .env python -m payrollpilot.mapping_measures`
+
+## Demo files
+
+The co-andes files follow the demo script: December (round 1 has the mistakes), January and February (renamed
+header). The January file assumes the round 2 edits of the script.
 
 ## Test
 

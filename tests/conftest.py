@@ -85,3 +85,52 @@ def checked_upload():
         return upload_id
 
     return upload
+
+
+@pytest.fixture
+def next_round():
+    """Uploads a corrected file as the next round of an upload, then matches and checks it."""
+    from payrollpilot.checking import check_round
+    from payrollpilot.db import client_transaction
+    from payrollpilot.uploads import add_round, match_round
+
+    def upload(client_id, upload_id, data, file_format):
+        with client_transaction(client_id) as conn:
+            round_no = add_round(conn, client_id, upload_id, "ana", file_format, None, data)
+        match_round(upload_id, round_no)
+        check_round(upload_id, round_no)
+        return round_no
+
+    return upload
+
+
+@pytest.fixture
+def workbook_of():
+    """A round file as the user saves it from the copy: the rows of `data`, the copy marker, and notes on the cells of
+    column 0 (keyed by employee ID). `reverse` puts the data rows in reverse order, as a sort in Excel does; it assumes
+    the header is row 0 (co-andes)."""
+    from io import BytesIO
+
+    from openpyxl import Workbook
+    from openpyxl.comments import Comment
+    from openpyxl.packaging.custom import StringProperty
+
+    from payrollpilot.tables import COPY_MARKER, read_rows
+
+    def build(data, file_format, marker=None, notes=None, reverse=False):
+        rows = read_rows(data, file_format, None)
+        if reverse:
+            rows = rows[:1] + rows[1:][::-1]
+        workbook = Workbook()
+        sheet = workbook.active
+        for index, row in enumerate(rows):
+            sheet.append([None if cell == "" else cell for cell in row])
+            if notes and row and row[0] in notes:
+                sheet.cell(index + 1, 1).comment = Comment(notes[row[0]], "PayrollPilot")
+        if marker:
+            workbook.custom_doc_props.append(StringProperty(name=COPY_MARKER, value=marker))
+        out = BytesIO()
+        workbook.save(out)
+        return out.getvalue()
+
+    return build

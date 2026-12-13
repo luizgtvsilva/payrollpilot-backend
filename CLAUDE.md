@@ -65,13 +65,16 @@ The design, the system design, the plans and the project log live in the Obsidia
   `PLAIN_COLUMNS`. Both lists live in `tests/test_schema_security.py`; a change to them is a deliberate, reviewed step.
 - Enqueue a job only after the transaction that wrote its data has committed. Queue messages carry IDs only.
 - Only the one-shot `rebuild` service holds the owner credential. `api` and `worker` connect as `pp_app`.
-- Uploaded files are untrusted. Read them only through `tables.read_rows` and `tables.sheet_names`: they cap the size,
-  and every parse failure becomes `UnreadableFile` with the error type only, because library messages can quote cells.
+- Uploaded files are untrusted. Read them only through `tables.read_rows`, `tables.sheet_names`, `tables.read_notes` and
+  `tables.copy_marker`: they cap the size, and every parse failure becomes `UnreadableFile` with the error type only,
+  because library messages can quote cells.
+- The highlighted copy is built from `read_rows` values. Every text cell is written as text, never as a formula.
 - Every model call goes through `gateway.resolve_with_model`. It sends headers, code profiles and masked values
   (`masking.mask_cell`) only. Headers are not masked (design 5.6).
 - No model call inside a transaction or under the round lock: the matching job calls the model between its two
   transactions.
 - Checks never change a value. The check job logs counts only, never a value, a header or a message.
+- A suggestion never changes a value.
 - Tests never call OpenRouter: `tests/conftest.py` replaces `gateway.complete_json` with a fake and removes the key.
   Only the `worker` service holds `OPENROUTER_API_KEY`.
 
