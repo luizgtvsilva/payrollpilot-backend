@@ -41,6 +41,15 @@ PLAIN_COLUMNS = {
     # Plan 4: stored findings. The findings and the field headers are in the payload.
     "app.round_checks.upload_id", "app.round_checks.round", "app.round_checks.client_id",
     "app.round_checks.mapping_id", "app.round_checks.mapping_version", "app.round_checks.created_at",
+    # Plan 5: corrections. Values, reasons and details are in the payload.
+    "app.corrections.correction_id", "app.corrections.upload_id", "app.corrections.round",
+    "app.corrections.client_id", "app.corrections.mapping_id", "app.corrections.mapping_version",
+    "app.corrections.employee_id", "app.corrections.field", "app.corrections.flagged_by_check",
+    "app.corrections.outcome", "app.corrections.fix_kind", "app.corrections.created_at",
+    # Plan 5: sign-offs. The change-set is in the payload.
+    "app.sign_offs.upload_id", "app.sign_offs.round", "app.sign_offs.client_id", "app.sign_offs.mapping_id",
+    "app.sign_offs.mapping_version", "app.sign_offs.signed_by", "app.sign_offs.open_warnings",
+    "app.sign_offs.kept_values", "app.sign_offs.created_at",
 }
 
 

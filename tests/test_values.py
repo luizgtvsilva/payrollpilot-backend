@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 
 from payrollpilot.fields import FIELD_TYPES, FIELDS, STANDING, THIS_CYCLE
-from payrollpilot.values import amount_text, parse, parse_stored
+from payrollpilot.values import Parsed, amount_text, parse, parse_stored, stored_text, typed_cell
 
 
 def test_every_field_has_a_type_and_one_kind():
@@ -105,3 +105,43 @@ def test_dates_follow_the_separator_of_the_profile_format(cell, column_format, v
 def test_amount_text_of_a_huge_amount():
     assert amount_text(Decimal("1" + "0" * 29)) == "100,000,000,000,000,000,000,000,000,000"
     assert amount_text(parse("money", "1" * 40, "whole numbers").value) == f"{int('1' * 40):,}"
+
+
+def test_workbook_float_noise_rounds_to_cents():
+    assert parse("money", 3850.0000000000005, "number cells") == Parsed(Decimal("3850.00"), True, "3850.0000000000005")
+    assert parse("hours", "37,5000001", "decimal comma").value == Decimal("37.50")
+
+
+def test_two_decimals_and_whole_amounts_keep_their_form():
+    assert str(parse("money", "2345.67", "decimal point").value) == "2345.67"
+    assert str(parse("money", "4200000", "whole numbers").value) == "4200000"
+
+
+@pytest.mark.parametrize("field, cell, column_format, stored", [
+    ("base_salary", "4.200.000", "decimal comma", "4200000"),
+    ("base_salary", 2345.67, "number cells", "2345.67"),
+    ("start_date", "15/03/2020", "DD/MM/YYYY", "2020-03-15"),
+    ("bank_account", "it60 x054", None, "IT60X054"),
+    ("level", 4.0, None, "4"),
+    ("bonus", "", None, None),
+])
+def test_stored_text_is_the_baseline_form(field, cell, column_format, stored):
+    parsed = parse(FIELD_TYPES[field], cell, column_format)
+    assert stored_text(parsed) == stored
+    assert parse_stored(field, stored).value == parsed.value
+
+
+@pytest.mark.parametrize("field, text, cell", [
+    ("start_date", "2020-03-15", date(2020, 3, 15)),
+    ("base_salary", "2345.67", Decimal("2345.67")),
+    ("weekly_hours", "42", Decimal("42")),
+    ("bank_account", "0123456789", "0123456789"),
+    ("bonus", None, None),
+])
+def test_typed_cell_gives_excel_types_for_the_stored_form(field, text, cell):
+    assert typed_cell(field, text) == cell
+
+
+def test_a_huge_amount_with_decimals_keeps_its_value_rounded_to_cents():
+    assert parse("money", "1" * 30 + ".126", "decimal point").value == Decimal("1" * 30 + ".13")
+    assert parse("money", 1e30 + 0.5, "number cells").ok is True

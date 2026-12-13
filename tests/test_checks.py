@@ -3,7 +3,7 @@ from decimal import Decimal
 from datetime import date
 from uuid import uuid4
 
-from payrollpilot.checks import groups, in_band, row_findings, run_checks
+from payrollpilot.checks import groups, in_band, row_findings, run_checks, sound_ids
 from payrollpilot.masking import profile_column
 from payrollpilot.matching import clean_header
 from payrollpilot.rules import PARAMS, Rule
@@ -164,6 +164,21 @@ def test_more_than_20_percent_folds_into_one_column_issue_with_a_hint():
 def test_unknown_ids_silence_joiners_and_leavers():
     found = run(employees(10), stored=[r | {"employee_id": f"X{i}"} for i, r in enumerate(employees(10))])
     assert {f.check for f in found} == {"unknown_ids"}
+
+
+def test_sound_ids_are_good_unique_and_of_this_client():
+    stored = employees(5)
+    baseline = baseline_from({NOV: stored})
+
+    def sound(*ids):
+        snapshot = file_of([r | {"employee_id": i} for r, i in zip(stored, ids)])
+        return sound_ids(snapshot, baseline, compare(snapshot, baseline))
+
+    assert sound("EMP0001", "EMP0002", "EMP0003", "EMP0004", "EMP0099")  # a joiner is sound
+    assert not sound("EMP0001", "EMP0002", "EMP0003", "EMP0004", "")
+    assert not sound("EMP0001", "EMP0002", "EMP0003", "EMP0004", 1.5)
+    assert not sound("EMP0001", "EMP0002", "EMP0003", "EMP0004", "EMP0001")
+    assert not sound("EMP0001", "EMP0002", "X3", "X4", "X5")  # unknown_ids
 
 
 def test_a_few_new_joiners_are_not_a_wrong_file():

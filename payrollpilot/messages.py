@@ -1,4 +1,6 @@
 """The text of every finding, built from a template when the API reads it. Messages are never stored."""
+from decimal import Decimal
+
 from payrollpilot.checks import Finding
 
 ROW_TEXTS = {
@@ -60,3 +62,48 @@ def message(finding: Finding, headers: dict[str, str]) -> str:
     if finding.check != "required_column":
         text += HINT_TEXTS.get(finding.hint, HINT_TEXTS[None])
     return text.format(**fields)
+
+
+# Not the locale: the month must read the same on every server.
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+          "November", "December")
+SUGGESTION_TEXTS = {
+    "scaled_power_of_10": "Same as {month}: the value was {times} times too {size}.",
+    "moved_column": "Same as {month}: the value belonged in {header}.",
+    "digits_swapped": "Same as {month}: two digits were swapped.",
+    "day_month_swapped": "Same as {month}: the day and the month were swapped.",
+    "other": "Same as {month}: the value was corrected by hand.",
+}
+
+
+def suggestion_text(suggestion: dict[str, str], headers: dict[str, str]) -> str:
+    year, month = suggestion["period"].split("-")[:2]
+    detail = suggestion.get("detail")
+    fields = {"month": f"{MONTHS[int(month) - 1]} {year}", "header": headers.get(detail, detail)}
+    if suggestion["kind"] == "scaled_power_of_10":
+        factor = Decimal(detail)
+        fields |= {"times": int(1 / factor if factor < 1 else factor), "size": "large" if factor < 1 else "small"}
+    text = SUGGESTION_TEXTS[suggestion["kind"]].format(**fields)
+    return text + (f" Suggested value: {suggestion['value']}." if "value" in suggestion else "")
+
+
+CELL_END = "To fix it, edit the cell. To keep the value, leave it and write why after 'Reason:'."
+COLUMN_END = "Fix the column in the file, or re-map the column in PayrollPilot."
+LEAVER_END = "If this person left, delete this row. If the row stays, the person stays employed."
+
+
+def finding_text(finding: Finding, headers: dict[str, str]) -> str:
+    text = message(finding, headers)
+    return text + f"\n{suggestion_text(finding.suggestion, headers)}" if finding.suggestion else text
+
+
+def cell_note(lines: list[str], reason: str | None) -> str:
+    return "\n\n".join(lines) + f"\n\n{CELL_END}\nReason: {reason or ''}"
+
+
+def column_note(lines: list[str]) -> str:
+    return "\n\n".join(lines) + f"\n\n{COLUMN_END}"
+
+
+def leaver_note(line: str) -> str:
+    return f"{line}\n\n{LEAVER_END}\nReason: "

@@ -9,6 +9,8 @@ from payrollpilot.crypto import client_cipher
 from payrollpilot.db import app_connect, client_transaction, owner_connect
 from payrollpilot.rebuild_db import rebuild_db
 
+pytestmark = pytest.mark.usefixtures("fresh_db")
+
 
 def test_client_sees_only_its_own_rows():
     with client_transaction("co-andes") as conn:

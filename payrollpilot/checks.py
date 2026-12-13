@@ -44,6 +44,7 @@ class Finding:
     amount: str | None = None  # the amount at stake, for sorting
     hint: str | None = None
     rule_id: str | None = None  # the rule version used (design 7.2)
+    suggestion: dict[str, str] | None = None  # a past fix of the same field and check; never changes a value
     id: str | None = None  # set when stored
 
 
@@ -132,6 +133,12 @@ def _joiners(snapshot: Snapshot, baseline: Baseline, comparison: Comparison, rul
         else:
             found.append(_finding("new_joiner", file_row))
     return found
+
+
+def clashing_ids(baseline: Baseline, comparison: Comparison) -> set[str]:
+    """The approved employees whose national ID a joiner has: the joiner is probably their row with a mistyped ID."""
+    of_joiners = {_text(r.values.get("national_id")) for r in comparison.joiners.values()} - {None}
+    return {i for i, values in baseline.employees.items() if _text(values.get("national_id")) in of_joiners}
 
 
 def _possible_leavers(comparison: Comparison) -> list[Finding]:
@@ -266,6 +273,12 @@ def _unknown_ids(comparison: Comparison, baseline: Baseline) -> list[Finding]:
         return []
     values = {"count": str(count), "total": str(total), "share": f"{Decimal(count) / total * 100:.0f}"}
     return [_column_finding("unknown_ids", "employee_id", values=values)]
+
+
+def sound_ids(snapshot: Snapshot, baseline: Baseline, comparison: Comparison) -> bool:
+    """Every row has a good employee ID of its own, and the IDs are those of this client."""
+    own = len(comparison.known) + len(comparison.joiners)  # rows with an empty, bad or repeated ID are in neither
+    return own == len(snapshot.rows) and not _unknown_ids(comparison, baseline)
 
 
 def _column_range(snapshot: Snapshot, baseline: Baseline) -> list[Finding]:

@@ -5,12 +5,20 @@ from io import BytesIO
 import openpyxl
 import pytest
 from openpyxl import Workbook
+from openpyxl.comments import Comment
+from openpyxl.packaging.custom import StringProperty
 
 from payrollpilot import tables
 from payrollpilot.demo_files import payroll_file
 from payrollpilot.matching import find_header_row, fingerprint_entries
 from payrollpilot.seed import EMPLOYEES_PER_CLIENT, HEADER_DICTIONARY, employees_of
-from payrollpilot.tables import UnreadableFile, read_rows, sheet_names
+from payrollpilot.tables import COPY_MARKER, UnreadableFile, copy_marker, read_notes, read_rows, sheet_names
+
+
+def saved(wb: Workbook) -> bytes:
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
 
 
 def workbook(*sheets) -> bytes:
@@ -114,3 +122,28 @@ def test_parse_errors_carry_no_cell_value():
         read_rows(workbook_with_text_in_a_number_cell("IT60X0542811101000000123456"), "xlsx", None)
     assert "IT60X" not in str(error.value)
     assert error.value.__cause__ is None and error.value.__suppress_context__
+
+
+def test_notes_and_the_copy_marker_are_read_back():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Id", "Salary"])
+    sheet.append(["E1", 100])
+    sheet["B2"].comment = Comment("Too high.\nReason: agreed", "PayrollPilot")
+    workbook.custom_doc_props.append(StringProperty(name=COPY_MARKER, value="u:1"))
+    data = saved(workbook)
+    assert read_notes(data, None, rows=2, columns=2) == {(1, 1): "Too high.\nReason: agreed"}
+    assert copy_marker(data) == "u:1"
+    assert copy_marker(saved(Workbook())) is None
+
+
+def test_a_broken_file_gives_unreadable_for_notes_and_marker():
+    with pytest.raises(UnreadableFile):
+        read_notes(b"not a workbook", None, rows=1, columns=1)
+    with pytest.raises(UnreadableFile):
+        copy_marker(b"not a workbook")
+
+
+def test_control_characters_are_removed_from_cells():
+    # openpyxl refuses them when the highlighted copy is written.
+    assert read_rows(b"id,name\n1,a\x01b\n", "csv", None) == [["id", "name"], ["1", "ab"]]

@@ -3,10 +3,11 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal
 
 from payrollpilot.fields import FIELD_TYPES
 
+CENT = Decimal("0.01")
 AMOUNT = re.compile(r"[+-]?\d+(\.\d+)?")
 
 
@@ -75,6 +76,9 @@ def parse(field_type: str, cell: object, column_format: str | None) -> Parsed:
             value = number if number.is_finite() else None
         elif isinstance(cell, str):
             value = _amount(text, column_format)
+        if value is not None and value.as_tuple().exponent < -2:  # workbook float noise
+            # the default 28-digit context would raise on a huge amount, and parsers are total
+            value = value.quantize(CENT, ROUND_HALF_UP, Context(prec=len(value.as_tuple().digits) + 2))
     elif field_type == "date":
         if isinstance(cell, datetime):
             value = cell.date()
@@ -95,3 +99,24 @@ def parse_stored(field: str, text: str | None) -> Parsed:
 def amount_text(value: Decimal) -> str:
     """18,000,000 and 2,345.67: two decimals only when the amount has cents."""
     return f"{value:,.2f}" if value != value.to_integral_value() else f"{value:,.0f}"
+
+
+def stored_text(parsed: Parsed) -> str | None:
+    """The baseline text that parse_stored reads back: a decimal point and ISO dates."""
+    if parsed.value is None:
+        return None
+    if isinstance(parsed.value, Decimal):
+        return format(parsed.value, "f")
+    return parsed.value.isoformat() if isinstance(parsed.value, date) else parsed.value
+
+
+def typed_cell(field: str, text: str | None) -> str | Decimal | date | None:
+    """A stored text as the Excel type the field needs, so a cell shows as a date or a number."""
+    if text is None:
+        return None
+    field_type = FIELD_TYPES[field]
+    if field_type == "date":
+        return date.fromisoformat(text)
+    if field_type in ("money", "hours"):
+        return Decimal(text)
+    return text

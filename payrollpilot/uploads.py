@@ -69,10 +69,36 @@ class RoundStateConflict(Exception):
         self.status = status
 
 
+class StaleRound(Exception):
+    def __init__(self, round_no: int):
+        super().__init__(f"round {round_no} is not the latest round")
+        self.round_no = round_no
+
+
+class PeriodApproved(Exception):
+    def __init__(self, period: date, latest: date):
+        super().__init__(f"period {period:%Y-%m} is at or before {latest:%Y-%m}")
+        self.period = period
+        self.latest = latest
+
+
+def latest_approved_period(conn: psycopg.Connection, client_id: str) -> date | None:
+    return conn.execute(
+        "select max(period) from app.approved_cycle_rows where client_id = %s", (client_id,)
+    ).fetchone()[0]
+
+
+def _require_open_period(conn: psycopg.Connection, client_id: str, period: date) -> None:
+    latest = latest_approved_period(conn, client_id)
+    if latest is not None and period <= latest:
+        raise PeriodApproved(period, latest)
+
+
 def create_upload(
     conn: psycopg.Connection, client_id: str, period: date, user: str, file_format: str, sheet: str | None, data: bytes
 ) -> UUID:
     """Stores round 1 of a new upload, with the file and the sheet name encrypted with the client's key."""
+    _require_open_period(conn, client_id, period)
     cipher = client_cipher(conn, client_id)
     upload_id = uuid4()
     conn.execute("insert into app.upload_clients (upload_id, client_id) values (%s, %s)", (upload_id, client_id))
@@ -87,6 +113,35 @@ def create_upload(
     )
     record_status(conn, client_id, upload_id, 1, "received")
     return upload_id
+
+
+def add_round(
+    conn: psycopg.Connection, client_id: str, upload_id: UUID, user: str, file_format: str, sheet: str | None, data: bytes
+) -> int:
+    """Stores the next round of an upload, encrypted as round 1 is, and records it as received."""
+    lock_upload(conn, upload_id)
+    latest = latest_round(conn, upload_id)
+    if latest_status(conn, upload_id, latest) == "signed_off":
+        raise RoundStateConflict("signed_off")
+    # Another upload can close the period: this one can never be signed then, so it takes no more files.
+    period = conn.execute("select period from app.uploads where upload_id = %s", (upload_id,)).fetchone()[0]
+    _require_open_period(conn, client_id, period)
+    cipher = client_cipher(conn, client_id)
+    round_no = latest + 1
+    conn.execute(
+        "insert into app.upload_rounds (upload_id, round, client_id, file_format, sheet, file, uploaded_by)"
+        " values (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            upload_id, round_no, client_id, file_format, cipher.encrypt(sheet.encode()) if sheet else None,
+            cipher.encrypt(data), user,
+        ),
+    )
+    record_status(conn, client_id, upload_id, round_no, "received")
+    return round_no
+
+
+def latest_round(conn: psycopg.Connection, upload_id: UUID) -> int:
+    return conn.execute("select max(round) from app.upload_rounds where upload_id = %s", (upload_id,)).fetchone()[0]
 
 
 def client_of_upload(upload_id: UUID) -> str | None:
@@ -175,6 +230,56 @@ def confirm_mapping(
     _use_mapping(conn, client_id, upload_id, round_no, mapping_id, version)
     record_status(conn, client_id, upload_id, round_no, "checking")
     return mapping_id, version
+
+
+def remap_round(
+    conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, user: str, decisions: dict[str, str]
+) -> tuple[UUID, int]:
+    """Saves the next version of the round's mapping with the new targets; the round is checked again (R9)."""
+    lock_upload(conn, upload_id)
+    lock_round(conn, upload_id, round_no)
+    if round_no != latest_round(conn, upload_id):
+        raise StaleRound(round_no)
+    _require_status(conn, upload_id, round_no, "in_review", "check_failed")
+    cipher = client_cipher(conn, client_id)
+    current = round_mapping(conn, cipher, upload_id, round_no)
+    columns = current.columns | decisions
+    reasons = _mapping_problems(round_match(conn, upload_id, round_no).proposals, decisions, columns, every_column=False)
+    if reasons:
+        raise MappingRejected(reasons)
+    if all(current.columns.get(entry) == target for entry, target in decisions.items()):
+        raise MappingRejected(["no column changes its target"])
+    version = conn.execute(
+        "select max(version) + 1 from app.mapping_versions where mapping_id = %s", (current.mapping_id,)
+    ).fetchone()[0]
+    conn.execute(
+        "insert into app.mapping_versions (mapping_id, version, client_id, upload_id, round, confirmed_by, payload)"
+        " values (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            current.mapping_id, version, client_id, upload_id, round_no, user,
+            seal_json(cipher, {"header_row": current.header_row, "columns": columns}),
+        ),
+    )
+    _use_mapping(conn, client_id, upload_id, round_no, current.mapping_id, version)
+    record_status(conn, client_id, upload_id, round_no, "checking")
+    return current.mapping_id, version
+
+
+def round_mapping(
+    conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int, version: tuple[UUID, int] | None = None
+) -> SavedMapping | None:
+    """The round's latest mapping version, or the named (mapping_id, version) of the round, with its columns."""
+    rows = conn.execute(
+        "select m.mapping_id, m.mapping_version, v.payload from app.round_mappings m"
+        " join app.mapping_versions v on v.mapping_id = m.mapping_id and v.version = m.mapping_version"
+        " and v.client_id = m.client_id where m.upload_id = %s and m.round = %s order by m.created_at desc",
+        (upload_id, round_no),
+    ).fetchall()
+    row = next((r for r in rows if version is None or (r[0], r[1]) == version), None)
+    if row is None:
+        return None
+    data = open_json(cipher, row[2])
+    return SavedMapping(row[0], row[1], data["header_row"], data["columns"])
 
 
 def choose_header_row(
@@ -342,6 +447,11 @@ def _mark_unreadable(conn: psycopg.Connection, client_id: str, upload_id: UUID, 
     record_status(conn, client_id, upload_id, round_no, "unreadable")
 
 
+def lock_upload(conn: psycopg.Connection, upload_id: UUID) -> None:
+    # Serialises the actions that add a round to one upload (the lock order is upload, then round).
+    conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(upload_id),))
+
+
 def lock_round(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> None:
     # Serialises the job and the user's actions on one round. pp_app has no UPDATE right, so no SELECT ... FOR UPDATE.
     conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{upload_id}:{round_no}",))
@@ -353,12 +463,19 @@ def _require_status(conn: psycopg.Connection, upload_id: UUID, round_no: int, *a
         raise RoundStateConflict(status)
 
 
-def round_rows(conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int) -> list[list[Cell]]:
+def round_file(
+    conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int
+) -> tuple[bytes, str, str | None]:
+    """The round's decrypted file, its format and its sheet name."""
     file_format, sheet, file = conn.execute(
         "select file_format, sheet, file from app.upload_rounds where upload_id = %s and round = %s",
         (upload_id, round_no),
     ).fetchone()
-    return read_rows(cipher.decrypt(file), file_format, cipher.decrypt(sheet).decode() if sheet else None)
+    return cipher.decrypt(file), file_format, cipher.decrypt(sheet).decode() if sheet else None
+
+
+def round_rows(conn: psycopg.Connection, cipher: Fernet, upload_id: UUID, round_no: int) -> list[list[Cell]]:
+    return read_rows(*round_file(conn, cipher, upload_id, round_no))
 
 
 def _saved_mappings(conn: psycopg.Connection, cipher: Fernet, client_id: str) -> list[SavedMapping]:
@@ -395,10 +512,15 @@ def _use_mapping(
     )
 
 
-def _mapping_problems(proposals: list[Proposal], decisions: dict[str, str], columns: dict[str, str]) -> list[str]:
+def _mapping_problems(
+    proposals: list[Proposal], decisions: dict[str, str], columns: dict[str, str], every_column: bool = True
+) -> list[str]:
     entries = {p.entry for p in proposals}
     reasons = [f"'{entry}' is not a column of this file" for entry in decisions if entry not in entries]
-    reasons += [f"no decision for column '{p.header}'" for p in proposals if p.needs_confirmation and p.entry not in decisions]
+    if every_column:
+        reasons += [
+            f"no decision for column '{p.header}'" for p in proposals if p.needs_confirmation and p.entry not in decisions
+        ]
     reasons += [f"'{target}' is not an allowed target" for target in decisions.values() if target not in TARGETS]
     used = Counter(target for entry, target in columns.items() if entry in entries and target != IGNORE)
     reasons += [f"target '{target}' is used by more than one column" for target, count in used.items() if count > 1]
