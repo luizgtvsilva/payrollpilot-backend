@@ -1,0 +1,9 @@
+# Mounted into the lgtm image's dashboard provisioning folder (compose.yaml).
+apiVersion: 1
+
+providers:
+  - name: PayrollPilot
+    type: file
+    options:
+      path: /otel-lgtm/grafana/conf/provisioning/dashboards/payrollpilot
+      foldersFromFilesStructure: false

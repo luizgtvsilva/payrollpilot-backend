@@ -4,7 +4,9 @@ import os
 from uuid import UUID
 
 from celery import Celery
+from celery.signals import worker_process_init
 
+from payrollpilot import telemetry
 from payrollpilot.checking import check_round
 from payrollpilot.uploads import match_round
 
@@ -15,6 +17,13 @@ celery.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
 )
+
+
+@worker_process_init.connect(weak=False)
+def start_telemetry(**_kwargs) -> None:
+    # In each pool process, after the fork: a batch processor's thread does not survive a fork (OpenTelemetry Celery
+    # docs).
+    telemetry.setup(telemetry.SERVICE_WORKER)
 
 
 @celery.task(name="match_round")

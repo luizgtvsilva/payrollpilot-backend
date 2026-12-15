@@ -1,4 +1,3 @@
-import logging
 from collections import Counter
 from dataclasses import asdict
 from datetime import date
@@ -9,9 +8,11 @@ from uuid import UUID
 import psycopg
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from psycopg.rows import class_row
 from pydantic import BaseModel, Field
 
+from payrollpilot import telemetry
 from payrollpilot.checking import round_findings
 from payrollpilot.checks import SEVERITY_ORDER, Finding, groups
 from payrollpilot.corrections import Correction, round_corrections
@@ -22,17 +23,16 @@ from payrollpilot.messages import message, suggestion_text
 from payrollpilot.review_copy import copy_of_round
 from payrollpilot.signoff import SignOffRefused, sign_off, sign_off_screen, stored_change_set
 from payrollpilot.tables import MAX_UPLOAD_BYTES, UnreadableFile, sheet_names
+from payrollpilot.snapshot import Stats, approved_cycles, monthly_history
 from payrollpilot.uploads import (
     MappingRejected, PeriodApproved, RoundStateConflict, StaleRound, add_round, choose_header_row, client_of_upload,
     confirm_mapping, create_upload, first_rows, latest_round, latest_status, remap_round, round_mapping, round_match,
 )
 from payrollpilot.worker import check_round_task, match_round_task
 
-# INFO, so every key unwrap shows in the container log (design 5.6). Uvicorn configures only its own loggers.
-# Plan 6 replaces this with OpenTelemetry.
-logging.basicConfig(level=logging.INFO)
-
+telemetry.setup(telemetry.SERVICE_API)
 app = FastAPI(title="PayrollPilot")
+FastAPIInstrumentor.instrument_app(app)
 
 
 class Client(BaseModel):
@@ -51,6 +51,17 @@ class UploadStatus(BaseModel):
     findings: dict[str, int] | None  # counts by severity of the latest round; None before the checks
 
 
+class ValueStatsView(BaseModel):
+    count: int
+    median: str
+    min: str
+    max: str
+
+
+class MonthStatsView(ValueStatsView):
+    period: str  # YYYY-MM
+
+
 class MappingColumn(BaseModel):
     entry: str
     header: str
@@ -60,6 +71,7 @@ class MappingColumn(BaseModel):
     reason: str | None  # the model's short reason
     strong: bool  # pre-select on the screen (design 6.5)
     profile: dict | None  # kind, format, empty share, distinct count, length; never a value
+    stats: ValueStatsView | None  # the numbers of a number column; for the authorized user only
 
 
 class MappingView(BaseModel):
@@ -70,6 +82,7 @@ class MappingView(BaseModel):
     missing: dict[str, str]
     targets: dict[str, str]  # target -> description
     confirmed: dict[str, str] | None  # the round's latest mapping, entry -> target
+    history: dict[str, list[MonthStatsView]]  # numeric field -> stats of each approved month
 
 
 class MappingDecision(BaseModel):
@@ -262,7 +275,7 @@ def upload_file(
         upload_id = create_upload(conn, client_id, date(year, month, 1), user, file_format, sheet, data)
         response = _upload_status(conn, upload_id)
     # Enqueue only after the commit, so the worker finds the upload.
-    # ponytail: if the enqueue fails after the commit, the round stays "received"; plan 6 adds a sweeper.
+    # ponytail: if the enqueue fails after the commit, the round stays "received"; a later plan adds a sweeper.
     match_round_task.delay(str(upload_id), 1)
     return response
 
@@ -361,14 +374,32 @@ def get_mapping(access: UploadAccess) -> MappingView:
         match = round_match(conn, upload_id, round_no)
         if match is None:
             raise RoundStateConflict(latest_status(conn, upload_id, round_no))
-        used = round_mapping(conn, client_cipher(conn, client_id), upload_id, round_no)
+        cipher = client_cipher(conn, client_id)
+        used = round_mapping(conn, cipher, upload_id, round_no)
+        period = conn.execute("select period from app.uploads where upload_id = %s", (upload_id,)).fetchone()[0]
+        history = monthly_history(approved_cycles(conn, cipher, client_id, period))
     return MappingView(
         round=round_no, tier=match.tier, header_row=match.header_row,
         columns=[
-            MappingColumn(**asdict(proposal), profile=match.profiles.get(proposal.entry)) for proposal in match.proposals
+            MappingColumn(
+                **asdict(proposal), profile=match.profiles.get(proposal.entry),
+                stats=_stats_view(match.column_stats.get(proposal.entry)),
+            ) for proposal in match.proposals
         ],
         missing=match.missing, targets={target: DESCRIPTIONS[target] for target in TARGETS},
         confirmed=used.columns if used else None,
+        history={
+            field: [MonthStatsView(period=f"{month:%Y-%m}", **_stats_view(stats).model_dump()) for month, stats in months]
+            for field, months in history.items()
+        },
+    )
+
+
+def _stats_view(stats: Stats | None) -> ValueStatsView | None:
+    if stats is None:
+        return None
+    return ValueStatsView(
+        count=stats.count, median=format(stats.median, "f"), min=format(stats.min, "f"), max=format(stats.max, "f")
     )
 
 

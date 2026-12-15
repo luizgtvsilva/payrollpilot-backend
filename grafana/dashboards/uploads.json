@@ -1,0 +1,119 @@
+{
+  "uid": "payrollpilot-uploads",
+  "title": "PayrollPilot · Uploads",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Status changes",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "interval": "5s",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (payrollpilot_status) (payrollpilot_upload_status_total)",
+          "legendFormat": "{{payrollpilot_status}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Time to the first screen: mean and p95",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "interval": "5s",
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(payrollpilot_round_time_to_user_seconds_sum) / sum(payrollpilot_round_time_to_user_seconds_count)",
+          "legendFormat": "mean"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (payrollpilot_round_time_to_user_seconds_bucket))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Tier mix",
+      "type": "piechart",
+      "gridPos": {"x": 0, "y": 8, "w": 6, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (payrollpilot_tier) (payrollpilot_match_tier_total)",
+          "legendFormat": "{{payrollpilot_tier}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Findings by check and country",
+      "type": "bargauge",
+      "gridPos": {"x": 6, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"min": 0}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (payrollpilot_check, payrollpilot_country) (payrollpilot_findings_total)",
+          "legendFormat": "{{payrollpilot_check}} {{payrollpilot_country}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Rounds per signed upload",
+      "type": "stat",
+      "gridPos": {"x": 18, "y": 8, "w": 6, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(payrollpilot_signoff_rounds_sum) / sum(payrollpilot_signoff_rounds_count)",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Recent uploads",
+      "type": "table",
+      "gridPos": {"x": 0, "y": 16, "w": 24, "h": 10},
+      "datasource": {"type": "tempo", "uid": "tempo"},
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{name=\"POST /clients/{client_id}/uploads\"}",
+          "tableType": "traces",
+          "limit": 20
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Logs",
+      "type": "logs",
+      "gridPos": {"x": 0, "y": 26, "w": 24, "h": 10},
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [
+        {"refId": "A", "expr": "{service_name=~\"payrollpilot-.*\"}"}
+      ]
+    }
+  ]
+}

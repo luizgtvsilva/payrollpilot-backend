@@ -29,6 +29,7 @@ FIELD_TYPES = {
     "level": "text", "start_date": "date", "effective_date": "date",
     "base_salary": "money", "bonus": "money", "overtime": "money", "expenses": "money", "weekly_hours": "hours",
 }
+NUMERIC_FIELDS = tuple(f for f in FIELDS if FIELD_TYPES.get(f) in ("money", "hours"))  # the history fields
 THIS_CYCLE = frozenset({"bonus", "overtime", "expenses"})
 STANDING = frozenset(FIELDS) - THIS_CYCLE - {"employee_id", "effective_date"}
 STANDING_NUMERIC = frozenset({"base_salary", "weekly_hours"})

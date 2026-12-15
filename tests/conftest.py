@@ -1,8 +1,15 @@
 import json
 import os
+import warnings
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk.metrics import Counter, Histogram
+from opentelemetry.sdk.metrics.export import AggregationTemporality, InMemoryMetricReader
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 TEST_DB = "localhost:5433/payrollpilot_test"
 # Always overwrite: the tests must never run against the dev database.
@@ -12,6 +19,25 @@ os.environ["PP_APP_DSN"] = f"postgresql://pp_app:{os.environ['PP_APP_PASSWORD']}
 # before it leaves the machine.
 os.environ["OPENROUTER_FAST_MODEL"] = "test/fast"
 os.environ.pop("OPENROUTER_API_KEY", None)
+# Telemetry stays in memory: the tests export nothing.
+os.environ.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+
+# opentelemetry-instrumentation-logging 0.67b1 imports the API module that 1.46 deprecated, and the warning fires once,
+# at import. An ini filterwarnings entry loses to `pytest -W error`, so the import happens here with the warning
+# ignored. Remove this block when the package imports opentelemetry.logs.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", "The opentelemetry._logs module is deprecated", DeprecationWarning)
+    import opentelemetry.instrumentation.logging  # noqa: E402, F401
+
+from payrollpilot import telemetry  # noqa: E402
+
+SPANS = InMemorySpanExporter()
+LOGS = InMemoryLogRecordExporter()
+# Delta: each collection holds only what was recorded since the one before.
+METRICS = InMemoryMetricReader(
+    preferred_temporality={Counter: AggregationTemporality.DELTA, Histogram: AggregationTemporality.DELTA}
+)
+telemetry.configure("payrollpilot-test", SimpleSpanProcessor(SPANS), METRICS, SimpleLogRecordProcessor(LOGS))
 
 from payrollpilot.openrouter import ModelReply  # noqa: E402
 from payrollpilot.rebuild_db import rebuild_db  # noqa: E402  (needs the DSNs above)
@@ -31,6 +57,34 @@ def fresh_db():
     rebuild_db()
 
 
+@pytest.fixture(autouse=True)
+def clear_telemetry():
+    """Clears spans and logs before the test's own setup, to keep memory flat. `fresh_db` runs after it, so
+    `telemetry_data` clears again once the seed has run."""
+    SPANS.clear()
+    LOGS.clear()
+
+
+@pytest.fixture
+def telemetry_data():
+    """The spans and logs of the test, and collect(): metric name to the data points recorded since the last call.
+    It drops what the seed and earlier tests recorded."""
+    SPANS.clear()
+    LOGS.clear()
+    METRICS.get_metrics_data()
+
+    def collect():
+        data = METRICS.get_metrics_data()
+        points = {}
+        for resource in data.resource_metrics if data else []:
+            for scope in resource.scope_metrics:
+                for metric in scope.metrics:
+                    points.setdefault(metric.name, []).extend(metric.data.data_points)
+        return points
+
+    return SimpleNamespace(spans=SPANS, logs=LOGS, collect=collect)
+
+
 class FakeModel:
     """Stands in for OpenRouter. Answers `unknown` unless a test sets `answers` (header -> target)."""
 
@@ -39,6 +93,7 @@ class FakeModel:
         self.raw: str | None = None  # a fixed reply, for broken answers
         self.error: Exception | None = None
         self.during_call = None  # runs once inside the call, for jobs and users acting meanwhile
+        self.usage = (812, 96, 0.00042)  # input tokens, output tokens, cost in USD
         self.calls: list[tuple[str, list[dict[str, str]]]] = []
 
     def __call__(self, model, messages, schema):
@@ -49,13 +104,13 @@ class FakeModel:
         if self.error:
             raise self.error
         if self.raw is not None:
-            return ModelReply(f"{model}-fake", self.raw)
+            return ModelReply(f"{model}-fake", self.raw, *self.usage)
         columns = json.loads(messages[-1]["content"])["columns"]
         answers = [
             {"column": c["column"], "target": self.answers.get(c["header"], "unknown"), "reason": "fake"}
             for c in columns
         ]
-        return ModelReply(f"{model}-fake", json.dumps({"answers": answers}))
+        return ModelReply(f"{model}-fake", json.dumps({"answers": answers}), *self.usage)
 
 
 @pytest.fixture(autouse=True)

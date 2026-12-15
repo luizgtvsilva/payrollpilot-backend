@@ -40,6 +40,13 @@ def signed_december(checked_upload, next_round, workbook_of):
     return upload_id, sign(upload_id, 2)
 
 
+def test_the_sign_off_records_the_signed_round(checked_upload, next_round, workbook_of, telemetry_data):
+    _, response = signed_december(checked_upload, next_round, workbook_of)
+    assert response.status_code == 201
+    [point] = telemetry_data.collect()["payrollpilot.signoff.rounds"]
+    assert (point.count, point.sum) == (1, 2)
+
+
 def test_change_set_events_and_the_next_cycle():
     baseline = baseline_from({NOV: [
         {"employee_id": "E1", "base_salary": "100", "bank_account": "111", "bonus": "5"},

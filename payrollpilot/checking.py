@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import psycopg
 from cryptography.fernet import Fernet
 
+from payrollpilot import telemetry
 from payrollpilot.checks import Finding, clashing_ids, run_checks, sound_ids
 from payrollpilot.corrections import (
     NO_CHECK, PastFix, compare_rounds, confirmed_leavers, past_fixes, store_corrections, with_suggestions,
@@ -45,7 +46,11 @@ def check_round(upload_id: UUID, round_no: int) -> None:
         logger.warning("checks skipped: unknown upload_id=%s", upload_id)
         return
     try:
-        _check(client_id, upload_id, round_no)
+        with telemetry.span("check_round", {
+            "payrollpilot.upload_id": str(upload_id), "payrollpilot.round": round_no,
+            "payrollpilot.client_id": client_id,
+        }):
+            _check(client_id, upload_id, round_no)
         return
     except Exception as error:  # noqa: BLE001  R15: a round must not stay in `checking` for ever
         # The type only: the message can quote a cell, so it is neither logged nor raised (Celery would log it).
@@ -157,6 +162,10 @@ def _check(client_id: str, upload_id: UUID, round_no: int) -> None:
                 }),
             ),
         )
+        for (check, severity), count in Counter((f.check, f.severity) for f in found).items():
+            telemetry.FINDINGS.add(count, {
+                "payrollpilot.check": check, "payrollpilot.severity": severity, "payrollpilot.country": country,
+            })
         record_status(conn, client_id, upload_id, round_no, "in_review")
         counts = Counter(f.severity for f in found)
         logger.info(

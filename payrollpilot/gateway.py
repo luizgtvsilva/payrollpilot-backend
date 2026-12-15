@@ -2,22 +2,28 @@
 validates every answer. Every model call goes through `resolve_with_model`; tests replace `complete_json` here."""
 
 import json
+import time
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from uuid import UUID, uuid4
 
 import openai
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from pydantic import BaseModel, ValidationError
 
+from payrollpilot import telemetry
 from payrollpilot.fields import IGNORE, fits
 from payrollpilot.masking import ColumnProfile, mask_cell, profile_column
 from payrollpilot.matching import Cell, Proposal
-from payrollpilot.openrouter import complete_json
+from payrollpilot.openrouter import ModelReply, complete_json
 
 # Starting values, tuned with the test set.
 SMALL_FILE_ROWS = 20  # ruling R2 (O3): in a smaller file, a length or a shape can identify a person
 SAMPLE_VALUES = 5
 MAX_TEXT_CHARS = 100  # every header, sample and previous-mapping key in a request
 MAX_MODEL_COLUMNS = 60
+TRIGGER = "mapping"  # the AI trigger that this gateway serves (design 8)
+PROVIDER = "openrouter"
 
 PROMPT = """You map the columns of a payroll file to target fields.
 The user message is JSON. `columns` lists the columns to map: an ID, the header, a profile that code computed, and sample values.
@@ -47,6 +53,7 @@ class ModelCall:
     error: str | None  # the exception type name, never its message
     answers: dict[str, str | None]  # entry -> validated target, None for unknown; every column to resolve
     reasons: dict[str, str]  # entry -> the model's reason, for the answered columns
+    call_id: UUID = field(default_factory=uuid4)  # also the ID on the span and in the stored row
 
 
 def data_rows(rows: list[list[Cell]], header_row: int) -> list[list[Cell]]:
@@ -100,17 +107,69 @@ def resolve_with_model(
         {"role": "user", "content": json.dumps(body, ensure_ascii=False)},
     ]
     unknown = {proposal.entry: None for proposal in proposals if proposal.target is None}
-    try:
-        reply = complete_json(model, messages, answer_schema(list(free)))
-    except openai.OpenAIError as error:
-        return ModelCall(model, "failed", messages, None, type(error).__name__, unknown, {})
-    try:
-        parsed = MappingAnswer.model_validate_json(reply.text)
-    except ValidationError:
-        return ModelCall(reply.model, "invalid", messages, reply.text, None, unknown, {})
-    sent = {str(index): proposal.entry for index, proposal in asked}
-    answers, reasons = _validated(parsed.answers, sent, profiles, free)
-    return ModelCall(reply.model, "answered", messages, reply.text, None, unknown | answers, reasons)
+    call_id = uuid4()
+    reply = None
+    attributes = {
+        "gen_ai.operation.name": "chat", "gen_ai.provider.name": PROVIDER, "gen_ai.request.model": model,
+        "payrollpilot.trigger": TRIGGER, "payrollpilot.call_id": str(call_id),
+    }
+    with telemetry.span(f"chat {model}", attributes, kind=SpanKind.CLIENT) as span:
+        started = time.monotonic()
+        try:
+            reply = complete_json(model, messages, answer_schema(list(free)))
+            parsed = MappingAnswer.model_validate_json(reply.text)
+        except openai.OpenAIError as error:
+            call = ModelCall(model, "failed", messages, None, type(error).__name__, unknown, {}, call_id)
+        except ValidationError:
+            call = ModelCall(reply.model, "invalid", messages, reply.text, None, unknown, {}, call_id)
+        else:
+            sent = {str(index): proposal.entry for index, proposal in asked}
+            answers, reasons = _validated(parsed.answers, sent, profiles, free)
+            call = ModelCall(reply.model, "answered", messages, reply.text, None, unknown | answers, reasons, call_id)
+        _record(span, model, call, reply, time.monotonic() - started, [proposal.entry for _, proposal in asked])
+    return call
+
+
+def _record(
+    span: Span, request_model: str, call: ModelCall, reply: ModelReply | None, seconds: float,
+    asked: list[str],
+) -> None:
+    """Sets the outcome on the span and records the AI metrics. Counts, IDs and the error type only: no header, message,
+    raw reply or reason."""
+    unknown = sum(call.answers[entry] is None for entry in asked)
+    span.set_attribute("payrollpilot.outcome", call.outcome)
+    span.set_attribute("payrollpilot.columns.sent", len(asked))
+    span.set_attribute("payrollpilot.columns.unknown", unknown)
+    shared = {
+        "gen_ai.operation.name": "chat", "gen_ai.provider.name": PROVIDER, "gen_ai.request.model": request_model,
+    }
+    duration_attributes = dict(shared)
+    if reply is not None:
+        span.set_attribute("gen_ai.response.model", reply.model)
+        shared["gen_ai.response.model"] = duration_attributes["gen_ai.response.model"] = reply.model
+        for token_type, count, attribute in (
+            ("input", reply.input_tokens, "gen_ai.usage.input_tokens"),
+            ("output", reply.output_tokens, "gen_ai.usage.output_tokens"),
+        ):
+            if count is not None:
+                span.set_attribute(attribute, count)
+                telemetry.TOKEN_USAGE.record(count, {**shared, "gen_ai.token.type": token_type})
+        if reply.cost is not None:
+            span.set_attribute("payrollpilot.cost", reply.cost)
+            telemetry.MODEL_COST.add(
+                reply.cost, {"gen_ai.request.model": request_model, "payrollpilot.trigger": TRIGGER}
+            )
+    if call.outcome == "failed":
+        span.set_attribute("error.type", call.error)
+        span.set_status(Status(StatusCode.ERROR, call.error))
+        duration_attributes["error.type"] = call.error
+    telemetry.OPERATION_DURATION.record(seconds, duration_attributes)
+    telemetry.MODEL_CALLS.add(
+        1,
+        {"gen_ai.request.model": request_model, "payrollpilot.trigger": TRIGGER, "payrollpilot.outcome": call.outcome},
+    )
+    telemetry.MODEL_COLUMNS.add(len(asked), {"payrollpilot.trigger": TRIGGER, "payrollpilot.result": "sent"})
+    telemetry.MODEL_COLUMNS.add(unknown, {"payrollpilot.trigger": TRIGGER, "payrollpilot.result": "unknown"})
 
 
 def _column(proposal: Proposal, index: int, data: list[list[Cell]], profile: ColumnProfile, small: bool) -> dict:

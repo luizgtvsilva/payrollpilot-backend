@@ -7,7 +7,7 @@ from payrollpilot.gateway import column_profiles, data_rows
 from payrollpilot.masking import profile_column
 from payrollpilot.matching import clean_header, find_header_row, fingerprint_entries
 from payrollpilot.seed import BASELINE_PERIOD, cycle_rows, employees_of
-from payrollpilot.snapshot import baseline_from, compare, read_snapshot
+from payrollpilot.snapshot import Stats, baseline_from, compare, monthly_history, read_snapshot, value_stats
 from payrollpilot.tables import read_rows
 
 DEC = date(2026, 12, 1)
@@ -84,3 +84,25 @@ def test_demo_files_carry_this_cycle_columns_and_accept_rows_without_pay():
     data, _ = payroll_file("co-andes", cycle_rows("co-andes", DEC), DEC)
     assert "Bonificación" in data.decode("utf-8-sig").splitlines()[0]
     payroll_file("it-lumen", employees_of("it-lumen"), DEC)  # no KeyError
+
+
+def test_value_stats_counts_and_takes_the_middle():
+    assert value_stats([Decimal("3"), Decimal("1"), Decimal("10"), Decimal("2")]) == Stats(
+        4, Decimal("2.5"), Decimal("1"), Decimal("10"))
+    assert value_stats([]) is None
+
+
+def test_monthly_history_has_every_numeric_field_by_month():
+    october, november = date(2026, 10, 1), date(2026, 11, 1)
+    history = monthly_history({
+        october: [{"employee_id": "E1", "base_salary": "1000", "bonus": "50.5"},
+                  {"employee_id": "E2", "base_salary": "3000"}],
+        november: [{"employee_id": "E1", "base_salary": "1000"}],
+    })
+    assert list(history) == ["base_salary", "weekly_hours", "bonus", "overtime", "expenses"]
+    assert history["base_salary"] == [
+        (october, Stats(2, Decimal("2000"), Decimal("1000"), Decimal("3000"))),
+        (november, Stats(1, Decimal("1000"), Decimal("1000"), Decimal("1000"))),
+    ]
+    assert history["bonus"] == [(october, Stats(1, Decimal("50.5"), Decimal("50.5"), Decimal("50.5")))]
+    assert history["weekly_hours"] == history["overtime"] == history["expenses"] == []

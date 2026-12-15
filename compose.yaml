@@ -47,6 +47,8 @@ services:
       PP_APP_DSN: postgresql://pp_app:${PP_APP_PASSWORD}@postgres:5432/payrollpilot
       PP_MASTER_KEY: ${PP_MASTER_KEY}
       PP_BROKER_URL: redis://redis:6379/0
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "5000"
 
   worker:
     build: .
@@ -62,3 +64,16 @@ services:
       PP_BROKER_URL: redis://redis:6379/0
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
       OPENROUTER_FAST_MODEL: ${OPENROUTER_FAST_MODEL}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "5000"
+
+  # Grafana with Prometheus, Tempo and Loki. No volume: `docker compose down` deletes the telemetry (R9). api and
+  # worker do not depend on it: telemetry never stops the application.
+  lgtm:
+    image: grafana/otel-lgtm:0.35.0
+    ports:
+      # Localhost only: the image lets anonymous users in to Grafana as Admin.
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./grafana/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/payrollpilot.yaml:ro
+      - ./grafana/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards/payrollpilot:ro
