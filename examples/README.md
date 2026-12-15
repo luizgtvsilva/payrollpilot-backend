@@ -18,8 +18,7 @@ employees.
 CAUTION: A sign-off approves December for that client. After it, the API refuses every other December file of that
 client (period already approved). Sign off only the last file that you test, or reset the database first.
 
-To reset the database to the seed, run `docker compose run --rm rebuild`. I did not test this command while the API
-runs.
+To reset the database to the seed, follow "Reset the data" in the backend `README.md`.
 
 ## What each file tests
 
