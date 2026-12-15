@@ -8,6 +8,7 @@ from cryptography.fernet import InvalidToken
 from payrollpilot.crypto import client_cipher
 from payrollpilot.db import app_connect, client_transaction, owner_connect
 from payrollpilot.rebuild_db import rebuild_db
+from payrollpilot.seed import BASELINE_PERIOD
 
 pytestmark = pytest.mark.usefixtures("fresh_db")
 
@@ -15,7 +16,8 @@ pytestmark = pytest.mark.usefixtures("fresh_db")
 def test_client_sees_only_its_own_rows():
     with client_transaction("co-andes") as conn:
         assert conn.execute(
-            "select client_id, count(*) from app.approved_cycle_rows group by client_id"
+            "select client_id, count(*) from app.approved_cycle_rows where period = %s group by client_id",
+            (BASELINE_PERIOD,),
         ).fetchall() == [("co-andes", 20)]
 
 
@@ -80,5 +82,6 @@ def test_rebuild_is_repeatable():
     rebuild_db()
     with owner_connect() as conn:
         assert conn.execute(
-            "select client_id, count(*) from app.approved_cycle_rows group by client_id order by 1"
+            "select client_id, count(*) from app.approved_cycle_rows where period = %s group by client_id order by 1",
+            (BASELINE_PERIOD,),
         ).fetchall() == [("co-andes", 20), ("it-lumen", 20)]

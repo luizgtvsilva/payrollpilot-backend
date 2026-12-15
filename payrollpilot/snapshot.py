@@ -2,12 +2,13 @@
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from statistics import median
 
 import psycopg
 from cryptography.fernet import Fernet
 
 from payrollpilot.crypto import open_json
-from payrollpilot.fields import FIELD_TYPES, FIELDS, IGNORE, STANDING
+from payrollpilot.fields import FIELD_TYPES, FIELDS, IGNORE, NUMERIC_FIELDS, STANDING
 from payrollpilot.matching import Cell, fingerprint_entries
 from payrollpilot.values import Parsed, parse, parse_stored
 
@@ -23,6 +24,14 @@ class Snapshot:
     rows: list[FileRow]
     columns: dict[str, int]  # field to column index
     headers: dict[str, str]  # field to the file's header text
+
+
+@dataclass(frozen=True)
+class Stats:
+    count: int
+    median: Decimal
+    min: Decimal
+    max: Decimal
 
 
 @dataclass(frozen=True)
@@ -105,12 +114,28 @@ def baseline_from(cycles: dict[date, list[dict[str, str]]]) -> Baseline:
     history: dict[str, list[Decimal]] = {}
     for rows in cycles.values():
         for row in rows:
-            for field, field_type in FIELD_TYPES.items():
-                if field_type in ("money", "hours"):
-                    parsed = parse_stored(field, row.get(field))
-                    if parsed.value is not None:
-                        history.setdefault(field, []).append(parsed.value)
+            for field in NUMERIC_FIELDS:
+                parsed = parse_stored(field, row.get(field))
+                if parsed.value is not None:
+                    history.setdefault(field, []).append(parsed.value)
     return Baseline(period, employees, history)
+
+
+def value_stats(values: list[Decimal]) -> Stats | None:
+    if not values:
+        return None
+    return Stats(len(values), median(values), min(values), max(values))
+
+
+def monthly_history(cycles: dict[date, list[dict[str, str]]]) -> dict[str, list[tuple[date, Stats]]]:
+    """Per numeric field, the stats of each approved month in date order; a month without a value is left out."""
+    history: dict[str, list[tuple[date, Stats]]] = {field: [] for field in NUMERIC_FIELDS}
+    for period in sorted(cycles):
+        for field in NUMERIC_FIELDS:
+            values = [p.value for row in cycles[period] if (p := parse_stored(field, row.get(field))).value is not None]
+            if (stats := value_stats(values)) is not None:
+                history[field].append((period, stats))
+    return history
 
 
 def compare(snapshot: Snapshot, baseline: Baseline) -> Comparison:

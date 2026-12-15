@@ -3,6 +3,7 @@ import json
 import httpx2
 import openai
 import pytest
+from opentelemetry.trace import NoOpTracer, SpanKind, StatusCode
 
 from payrollpilot.fields import DESCRIPTIONS, TARGETS
 from payrollpilot.gateway import PROMPT, resolve_with_model
@@ -108,7 +109,70 @@ def test_broken_reply_is_invalid(model, raw):
 
 
 def test_failed_call_keeps_the_error_type_only(model):
-    model.error = openai.APIConnectionError(request=httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions"))
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    model.error = openai.APIConnectionError(request=request)
     call = resolve(table())
     assert (call.model, call.outcome, call.raw, call.error) == ("test/fast", "failed", None, "APIConnectionError")
     assert call.answers == {"ret mensual": None, "nota": None}
+
+
+AI_ATTRIBUTES = {"gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.model",
+                 "gen_ai.token.type", "error.type", "payrollpilot.trigger", "payrollpilot.outcome",
+                 "payrollpilot.result"}
+AI_METRICS = ("gen_ai.client.token.usage", "gen_ai.client.operation.duration", "payrollpilot.model.calls",
+              "payrollpilot.model.cost", "payrollpilot.model.columns")
+
+
+def chat_span(telemetry_data):
+    [span] = [s for s in telemetry_data.spans.get_finished_spans() if s.name == "chat test/fast"]
+    return span
+
+
+def test_a_model_call_records_a_chat_span_with_its_usage(model, telemetry_data):
+    model.answers = {"Ret. mensual": "base_salary"}
+    call = resolve(table())
+    sent = len(body(call)["columns"])
+    span = chat_span(telemetry_data)
+    assert span.kind == SpanKind.CLIENT
+    assert dict(span.attributes) == {
+        "gen_ai.operation.name": "chat", "gen_ai.provider.name": "openrouter",
+        "gen_ai.request.model": "test/fast", "gen_ai.response.model": "test/fast-fake",
+        "gen_ai.usage.input_tokens": 812, "gen_ai.usage.output_tokens": 96, "payrollpilot.cost": 0.00042,
+        "payrollpilot.trigger": "mapping", "payrollpilot.outcome": "answered",
+        "payrollpilot.columns.sent": sent, "payrollpilot.columns.unknown": sent - 1,
+        "payrollpilot.call_id": str(call.call_id),
+    }
+
+
+def test_the_ai_metrics_add_up_tokens_cost_and_columns(model, telemetry_data):
+    model.answers = {"Ret. mensual": "base_salary"}
+    sent = len(body(resolve(table()))["columns"])
+    metrics = telemetry_data.collect()
+    tokens = {p.attributes["gen_ai.token.type"]: p.sum for p in metrics["gen_ai.client.token.usage"]}
+    assert tokens == {"input": 812, "output": 96}
+    assert [p.value for p in metrics["payrollpilot.model.cost"]] == [pytest.approx(0.00042)]
+    columns = {p.attributes["payrollpilot.result"]: p.value for p in metrics["payrollpilot.model.columns"]}
+    assert columns == {"sent": sent, "unknown": sent - 1}
+    assert all(set(p.attributes) <= AI_ATTRIBUTES for name in AI_METRICS for p in metrics.get(name, []))
+
+
+def test_a_failed_call_records_the_error_type_and_no_usage(model, telemetry_data):
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    model.error = openai.APIConnectionError(request=request)
+    resolve(table())
+    span = chat_span(telemetry_data)
+    assert (span.status.status_code, span.status.description) == (StatusCode.ERROR, "APIConnectionError")
+    assert span.attributes["error.type"] == "APIConnectionError"
+    assert span.attributes["payrollpilot.outcome"] == "failed"
+    assert not {"gen_ai.usage.input_tokens", "gen_ai.response.model", "payrollpilot.cost"} & set(span.attributes)
+    metrics = telemetry_data.collect()
+    assert "gen_ai.client.token.usage" not in metrics and "payrollpilot.model.cost" not in metrics
+    assert [dict(p.attributes) for p in metrics["payrollpilot.model.calls"]] == [
+        {"gen_ai.request.model": "test/fast", "payrollpilot.trigger": "mapping", "payrollpilot.outcome": "failed"}]
+    assert [p.attributes["error.type"] for p in metrics["gen_ai.client.operation.duration"]] == ["APIConnectionError"]
+
+
+def test_a_model_call_without_telemetry_still_answers(model, monkeypatch):
+    monkeypatch.setattr("payrollpilot.telemetry.tracer", NoOpTracer())
+    model.answers = {"Ret. mensual": "base_salary"}
+    assert resolve(table()).outcome == "answered"

@@ -2,10 +2,8 @@
   "permissions": {
     "allow": [
       "Bash(rtk *)",
+      "Bash(rtk proxy *)",
       "mcp__serena"
-    ],
-    "ask": [
-      "Bash(rtk proxy *)"
     ],
     "deny": [
       "Bash(git commit *)",
@@ -16,6 +14,11 @@
       "Bash(rtk git push *)",
       "Bash(rtk git rebase *)",
       "Bash(rtk git reset *)",
+      "Bash(rtk proxy git commit *)",
+      "Bash(rtk proxy git push *)",
+      "Bash(rtk proxy git rebase *)",
+      "Bash(rtk proxy git reset *)",
+      "Bash(rtk proxy rm *)",
       "Bash(rm *)"
     ]
   }

@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 from openpyxl.comments import Comment
 
 from payrollpilot.api import app
+from payrollpilot.db import client_transaction
 from payrollpilot.demo_files import ANDES_HEADERS, RENAMED_ANDES_HEADERS, payroll_file, scenario_rows
 from payrollpilot.seed import cycle_rows
 
@@ -116,6 +117,12 @@ def test_three_cycles_of_the_demo(model):
 
     # Cycle 3: a renamed header (close match) and a repeated mistake. The December fix comes back.
     third = upload(FEB, RENAMED_ANDES_HEADERS)
+    salary = api.get(f"/uploads/{third}/mapping", headers=ANA).json()["history"]["base_salary"]
+    assert [m["period"] for m in salary][-2:] == ["2026-12", "2027-01"]
+    with client_transaction("co-andes") as conn:
+        january = conn.execute(
+            "select count(*) from app.approved_cycle_rows where period = %s", (JAN,)).fetchone()[0]
+    assert salary[-1]["count"] == january
     assert api.get(f"/uploads/{third}", headers=ANA).json()["tier"] == "close"
     confirm(third)
     found = findings(third)

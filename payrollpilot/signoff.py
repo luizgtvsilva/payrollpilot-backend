@@ -8,6 +8,7 @@ from uuid import UUID
 
 import psycopg
 
+from payrollpilot import telemetry
 from payrollpilot.checking import round_findings, round_snapshot
 from payrollpilot.checks import Finding
 from payrollpilot.corrections import NO_CHECK, Correction, round_corrections
@@ -173,6 +174,7 @@ def sign_off(
             ],
         )
     record_status(conn, client_id, upload_id, round_no, "signed_off")
+    telemetry.SIGNOFF_ROUNDS.record(round_no)
     return {"round": round_no, "status": "signed_off", "open_warnings": open_warnings, "kept_values": kept_values}
 
 

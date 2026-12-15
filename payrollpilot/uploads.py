@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import psycopg
 from cryptography.fernet import Fernet
 
+from payrollpilot import telemetry
 from payrollpilot.crypto import client_cipher, open_json, seal_json
 from payrollpilot.db import app_connect, client_transaction
 from payrollpilot.checks import in_band, median
@@ -21,7 +22,7 @@ from payrollpilot.matching import (
     HEADER_SEARCH_ROWS, Cell, Proposal, SavedMapping, decide_tier, find_header_row, fingerprint_entries,
     has_header_text, is_strong, missing_columns, propose,
 )
-from payrollpilot.snapshot import approved_cycles, baseline_from
+from payrollpilot.snapshot import Stats, approved_cycles, baseline_from, value_stats
 from payrollpilot.tables import UnreadableFile, read_rows
 from payrollpilot.values import amount_text, parse
 
@@ -40,6 +41,7 @@ class RoundMatch:
     proposals: list[Proposal]
     missing: dict[str, str]  # close tier: entries of the saved mapping that the file no longer has
     profiles: dict[str, dict]  # entry -> ColumnProfile as a dict
+    column_stats: dict[str, Stats]  # entry -> stats of its parsed values, number columns only
 
 
 @dataclass(frozen=True)
@@ -53,7 +55,7 @@ class PendingMatch:
     proposals: list[Proposal]
     missing: dict[str, str]
     profiles: dict[str, ColumnProfile]
-    medians: dict[str, Decimal]  # entry -> median of its parsed values, number columns only
+    column_stats: dict[str, Stats]  # entry -> stats of its parsed values, number columns only
     history_medians: dict[str, Decimal]  # standing numeric field -> median of its approved history
 
 
@@ -160,10 +162,25 @@ def latest_status(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> s
 
 
 def record_status(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, status: str) -> None:
+    seconds = None
+    if status in telemetry.USER_STATUSES:
+        # The database clock on both ends: the events are written by the API and by the worker (R7).
+        received, earlier, now = conn.execute(
+            "select min(created_at) filter (where status = 'received'),"
+            " count(*) filter (where status = any(%s)), clock_timestamp()"
+            " from app.upload_events where upload_id = %s and round = %s",
+            (list(telemetry.USER_STATUSES), upload_id, round_no),
+        ).fetchone()
+        if earlier == 0 and received is not None:
+            seconds = (now - received).total_seconds()
     conn.execute(
         "insert into app.upload_events (upload_id, round, client_id, status) values (%s, %s, %s, %s)",
         (upload_id, round_no, client_id, status),
     )
+    # ponytail: counted before the commit, so a rolled-back transaction still counts; fine for dashboard rates.
+    telemetry.UPLOAD_STATUS.add(1, {"payrollpilot.status": status})
+    if seconds is not None:
+        telemetry.TIME_TO_USER.record(seconds, {"payrollpilot.status": status})
 
 
 def match_round(upload_id: UUID, round_no: int) -> None:
@@ -172,16 +189,19 @@ def match_round(upload_id: UUID, round_no: int) -> None:
     if client_id is None:
         logger.warning("matching skipped: unknown upload_id=%s", upload_id)
         return
-    pending = _match_with_code(client_id, upload_id, round_no)
-    if pending is None:
-        return
-    # No transaction and no round lock here: a model call takes seconds (plan 2, carried note).
-    call = resolve_with_model(
-        model=os.environ.get("OPENROUTER_FAST_MODEL", ""), country=pending.country, rows=pending.rows,
-        header_row=pending.header_row, proposals=pending.proposals, targets=ALL_TARGETS,
-        previous=pending.mapping.columns if pending.tier == "close" else None,
-    )
-    _store_model_match(client_id, upload_id, round_no, pending, call)
+    with telemetry.span("match_round", {
+        "payrollpilot.upload_id": str(upload_id), "payrollpilot.round": round_no, "payrollpilot.client_id": client_id,
+    }):
+        pending = _match_with_code(client_id, upload_id, round_no)
+        if pending is None:
+            return
+        # No transaction and no round lock here: a model call takes seconds (plan 2, carried note).
+        call = resolve_with_model(
+            model=os.environ.get("OPENROUTER_FAST_MODEL", ""), country=pending.country, rows=pending.rows,
+            header_row=pending.header_row, proposals=pending.proposals, targets=ALL_TARGETS,
+            previous=pending.mapping.columns if pending.tier == "close" else None,
+        )
+        _store_model_match(client_id, upload_id, round_no, pending, call)
 
 
 def round_match(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> RoundMatch | None:
@@ -198,6 +218,10 @@ def round_match(conn: psycopg.Connection, upload_id: UUID, round_no: int) -> Rou
     return RoundMatch(
         tier, data["header_row"], mapping_id, mapping_version,
         [Proposal(**proposal) for proposal in data["proposals"]], data["missing"], data["profiles"],
+        {
+            entry: Stats(s["count"], Decimal(s["median"]), Decimal(s["min"]), Decimal(s["max"]))
+            for entry, s in data["column_stats"].items()
+        },
     )
 
 
@@ -341,7 +365,7 @@ def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingM
             for p in propose(entries, headers, mapping, _header_dictionary(conn, client_id))
         ]
         country = conn.execute("select country from app.clients where id = %s", (client_id,)).fetchone()[0]
-        medians = _column_medians(data_rows(rows, header_row), entries, profiles)
+        column_stats = _column_stats(data_rows(rows, header_row), entries, profiles)
         period = conn.execute("select period from app.uploads where upload_id = %s", (upload_id,)).fetchone()[0]
         # ponytail: every match decrypts every approved row of the client, also on the exact tier and the
         # dictionary-only path, which never read it. Upgrade: load only on the path that returns `pending`, or keep a per-field median
@@ -349,7 +373,7 @@ def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingM
         history = baseline_from(approved_cycles(conn, cipher, client_id, period)).history
         history_medians = {f: m for f in STANDING_NUMERIC if (m := median(history.get(f, []))) is not None}
         pending = PendingMatch(
-            country, rows, header_row, tier, mapping, proposals, missing, profiles, medians, history_medians
+            country, rows, header_row, tier, mapping, proposals, missing, profiles, column_stats, history_medians
         )
         if tier == "exact":
             _insert_match(conn, cipher, client_id, upload_id, round_no, pending)
@@ -363,18 +387,18 @@ def _match_with_code(client_id: str, upload_id: UUID, round_no: int) -> PendingM
         return pending
 
 
-def _column_medians(
+def _column_stats(
     data: list[list[Cell]], entries: list[str], profiles: dict[str, ColumnProfile]
-) -> dict[str, Decimal]:
-    medians = {}
+) -> dict[str, Stats]:
+    column_stats = {}
     for index, entry in enumerate(entries):
         if profiles[entry].kind != "number":
             continue
         parsed = [parse("money", row[index], profiles[entry].format) for row in data if index < len(row)]
-        found = median([p.value for p in parsed if p.ok and p.value is not None])
+        found = value_stats([p.value for p in parsed if p.ok and p.value is not None])
         if found is not None:
-            medians[entry] = found
-    return medians
+            column_stats[entry] = found
+    return column_stats
 
 
 def _store_model_match(client_id: str, upload_id: UUID, round_no: int, pending: PendingMatch, call: ModelCall) -> None:
@@ -387,7 +411,7 @@ def _store_model_match(client_id: str, upload_id: UUID, round_no: int, pending: 
             "insert into app.model_calls (call_id, upload_id, round, client_id, model, outcome, payload)"
             " values (%s, %s, %s, %s, %s, %s, %s)",
             (
-                uuid4(), upload_id, round_no, client_id, call.model, call.outcome,
+                call.call_id, upload_id, round_no, client_id, call.model, call.outcome,
                 seal_json(cipher, {
                     "messages": call.messages, "raw": call.raw, "error": call.error, "answers": call.answers,
                     "reasons": call.reasons,
@@ -411,7 +435,8 @@ def _with_answer(proposal: Proposal, call: ModelCall, pending: PendingMatch) -> 
     target, reason = call.answers[proposal.entry], call.reasons.get(proposal.entry)
     if target is None:
         return replace(proposal, reason=reason)
-    usual, found = pending.history_medians.get(target), pending.medians.get(proposal.entry)
+    usual, stats = pending.history_medians.get(target), pending.column_stats.get(proposal.entry)
+    found = stats.median if stats else None
     if usual is not None and found is not None and not in_band(found, usual):
         reason = (
             f"The values do not fit this client's history of {target}: "
@@ -436,9 +461,17 @@ def _insert_match(
                 "header_row": pending.header_row, "proposals": [asdict(p) for p in pending.proposals],
                 "missing": pending.missing,
                 "profiles": {entry: asdict(profile) for entry, profile in pending.profiles.items()},
+                "column_stats": {
+                    entry: {
+                        "count": s.count, "median": format(s.median, "f"), "min": format(s.min, "f"),
+                        "max": format(s.max, "f"),
+                    }
+                    for entry, s in pending.column_stats.items()
+                },
             }),
         ),
     )
+    telemetry.MATCH_TIER.add(1, {"payrollpilot.tier": pending.tier})
 
 
 def _mark_unreadable(conn: psycopg.Connection, client_id: str, upload_id: UUID, round_no: int, reason: str) -> None:

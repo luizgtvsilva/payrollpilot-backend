@@ -83,3 +83,10 @@ def test_missing_key_raises_an_sdk_error(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(openai.OpenAIError):
         openrouter.complete_json("m", MESSAGES, SCHEMA)
+
+
+def test_reply_carries_the_usage(monkeypatch):
+    usage = {"prompt_tokens": 812, "completion_tokens": 96, "total_tokens": 908, "cost": 0.00042}
+    openrouter_answering(monkeypatch, 200, {**COMPLETION, "usage": usage})
+    reply = openrouter.complete_json("anthropic/claude-haiku-5.5", MESSAGES, SCHEMA)
+    assert (reply.input_tokens, reply.output_tokens, reply.cost) == (812, 96, 0.00042)

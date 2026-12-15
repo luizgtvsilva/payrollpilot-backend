@@ -1,0 +1,120 @@
+{
+  "uid": "payrollpilot-ai",
+  "title": "PayrollPilot · AI",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Calls by model",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "interval": "5s",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gen_ai_request_model) (payrollpilot_model_calls_total)",
+          "legendFormat": "{{gen_ai_request_model}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Tokens in and out by model",
+      "type": "timeseries",
+      "gridPos": {"x": 8, "y": 0, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "interval": "5s",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gen_ai_request_model, gen_ai_token_type) (gen_ai_client_token_usage_sum)",
+          "legendFormat": "{{gen_ai_request_model}} {{gen_ai_token_type}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Latency by model: mean and p95",
+      "type": "timeseries",
+      "gridPos": {"x": 16, "y": 0, "w": 8, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "interval": "5s",
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gen_ai_request_model) (gen_ai_client_operation_duration_seconds_sum) / sum by (gen_ai_request_model) (gen_ai_client_operation_duration_seconds_count)",
+          "legendFormat": "mean {{gen_ai_request_model}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, gen_ai_request_model) (gen_ai_client_operation_duration_seconds_bucket))",
+          "legendFormat": "p95 {{gen_ai_request_model}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Cost since start",
+      "type": "stat",
+      "gridPos": {"x": 0, "y": 8, "w": 6, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "decimals": 4}},
+      "targets": [
+        {"refId": "A", "expr": "sum(payrollpilot_model_cost_total)", "instant": true, "range": false}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Outcomes",
+      "type": "piechart",
+      "gridPos": {"x": 6, "y": 8, "w": 6, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (payrollpilot_outcome) (payrollpilot_model_calls_total)",
+          "legendFormat": "{{payrollpilot_outcome}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Columns sent and unknown",
+      "type": "bargauge",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"min": 0}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (payrollpilot_result) (payrollpilot_model_columns_total)",
+          "legendFormat": "{{payrollpilot_result}}",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Recent model calls",
+      "type": "table",
+      "gridPos": {"x": 0, "y": 16, "w": 24, "h": 10},
+      "datasource": {"type": "tempo", "uid": "tempo"},
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "traceql",
+          "query": "{span.gen_ai.operation.name=\"chat\"} | select(span.gen_ai.request.model, span.gen_ai.response.model, span.gen_ai.usage.input_tokens, span.gen_ai.usage.output_tokens, span.payrollpilot.cost, span.payrollpilot.outcome, span.payrollpilot.call_id)",
+          "tableType": "spans",
+          "limit": 20
+        }
+      ]
+    }
+  ]
+}

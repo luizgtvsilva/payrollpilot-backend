@@ -14,6 +14,7 @@ def rebuild_db() -> None:
 
 
 if __name__ == "__main__":
-    # INFO, so every key unwrap shows in the container log (design 5.6). Plan 6 replaces this with OpenTelemetry.
+    # INFO, so every key unwrap shows in the container log (design 5.6). The one-shot rebuild keeps console logs only
+    # and sends no telemetry.
     logging.basicConfig(level=logging.INFO)
     rebuild_db()

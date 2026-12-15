@@ -1,5 +1,7 @@
 from datetime import date
+from decimal import Decimal
 from io import BytesIO
+from statistics import median
 from uuid import uuid4
 
 import pytest
@@ -8,8 +10,9 @@ from openpyxl import Workbook
 
 from payrollpilot.api import app
 from payrollpilot.demo_files import payroll_file
-from payrollpilot.fields import DESCRIPTIONS
-from payrollpilot.seed import cycle_rows, employees_of
+from payrollpilot.db import owner_connect
+from payrollpilot.fields import DESCRIPTIONS, NUMERIC_FIELDS
+from payrollpilot.seed import BASELINE_PERIOD, cycle_rows, employees_of
 from payrollpilot.tables import MAX_UPLOAD_BYTES
 
 pytestmark = pytest.mark.usefixtures("fresh_db")
@@ -207,3 +210,52 @@ def test_remap_refusals():
     assert remap(upload_id, {"nombres": "first_name"}).status_code == 422  # no change
     response = remap(upload_id, {"nombres": "ignore"}, round_no=2)
     assert (response.status_code, response.json()["detail"]) == (409, "round 2 is not the latest round")
+
+
+SMALL = "Código empleado,Sueldo,Nombres\nEMP0001,1000,Ana\nEMP0002,2000,Luis\nEMP0003,9000,Marta\n".encode()
+
+
+def post_small(data=SMALL):
+    return api.post("/clients/co-andes/uploads", headers=ANA, data={"period": "2026-12"},
+                    files={"file": ("small.csv", data)})
+
+
+def mapping_view(upload_id):
+    return api.get(f"/uploads/{upload_id}/mapping", headers=ANA).json()
+
+
+def test_the_mapping_view_shows_the_history_and_the_column_numbers():
+    view = mapping_view(post_small().json()["upload_id"])
+    columns = {c["header"]: c for c in view["columns"]}
+    assert columns["Sueldo"]["stats"] == {"count": 3, "median": "2000", "min": "1000", "max": "9000"}
+    assert columns["Nombres"]["stats"] is None
+    assert list(view["history"]) == list(NUMERIC_FIELDS)
+    salary = view["history"]["base_salary"]
+    assert [m["period"] for m in salary] == ["2026-06", "2026-07", "2026-08", "2026-09", "2026-10", "2026-11"]
+    november = [Decimal(r["base_salary"]) for r in cycle_rows("co-andes", BASELINE_PERIOD)]
+    assert salary[-1] == {"period": "2026-11", "count": 20, "median": format(median(november), "f"),
+                          "min": format(min(november), "f"), "max": format(max(november), "f")}
+    assert view["history"]["expenses"] == []
+
+
+def test_without_approved_months_the_history_is_empty():
+    with owner_connect() as conn:
+        conn.execute("delete from app.approved_cycle_rows where client_id = 'co-andes'")
+    view = mapping_view(post_small().json()["upload_id"])
+    assert view["history"] == {field: [] for field in NUMERIC_FIELDS}
+
+
+def test_a_later_round_shows_the_numbers_of_its_own_file():
+    upload_id = post_small().json()["upload_id"]
+    view = mapping_view(upload_id)
+    columns = {c["entry"]: c["target"] or "base_salary" for c in view["columns"] if c["needs_confirmation"]}
+    assert api.post(f"/uploads/{upload_id}/mapping/confirm", headers=ANA,
+                    json={"round": 1, "columns": columns}).status_code == 200
+    second = SMALL + "EMP0004,4000,Rosa\n".encode()
+    assert api.post(f"/uploads/{upload_id}/rounds", headers=ANA,
+                    files={"file": ("small.csv", second)}).status_code == 202
+    view = mapping_view(upload_id)
+    assert view["round"] == 2
+    assert {c["header"]: c for c in view["columns"]}["Sueldo"]["stats"] == {
+        "count": 4, "median": "3000", "min": "1000", "max": "9000"}
+    assert len(view["history"]["base_salary"]) == 6

@@ -8,7 +8,8 @@ from payrollpilot.synthetic import make_employees, make_pay
 CLIENTS = [("co-andes", "Andes Alimentos S.A.S.", "CO"), ("it-lumen", "Lumen Design S.r.l.", "IT")]
 USERS = ["ana", "bruno"]
 USER_CLIENTS = [("ana", "co-andes"), ("ana", "it-lumen"), ("bruno", "co-andes")]
-BASELINE_PERIOD = date(2026, 11, 1)
+SEEDED_PERIODS = tuple(date(2026, month, 1) for month in range(6, 12))
+BASELINE_PERIOD = SEEDED_PERIODS[-1]
 EMPLOYEES_PER_CLIENT = 20
 # Generic headers per country, in cleaned form (decision 40). The salary headers are left out on purpose, so the model
 # runs in demo cycle 1.
@@ -64,9 +65,10 @@ def employees_of(client_id: str) -> list[dict[str, str]]:
 
 
 def cycle_rows(client_id: str, period: date) -> list[dict[str, str]]:
-    """The employees of a client with the pay of the period."""
+    """The employees of a client who had started by the end of the period, with the pay of the period."""
     country = next(c for known_id, _, c in CLIENTS if known_id == client_id)
-    rows = employees_of(client_id)
+    next_month = date(period.year + period.month // 12, period.month % 12 + 1, 1)
+    rows = [r for r in employees_of(client_id) if date.fromisoformat(r["start_date"]) < next_month]
     pay = make_pay(country, [row["employee_id"] for row in rows], period)
     return [{**row, **pay.get(row["employee_id"], {})} for row in rows]
 
@@ -98,7 +100,8 @@ def seed() -> None:
                 "insert into app.approved_cycle_rows (client_id, period, employee_id, payload)"
                 " values (%s, %s, %s, %s)",
                 [
-                    (client_id, BASELINE_PERIOD, row["employee_id"], seal_json(cipher, row))
-                    for row in cycle_rows(client_id, BASELINE_PERIOD)
+                    (client_id, period, row["employee_id"], seal_json(cipher, row))
+                    for period in SEEDED_PERIODS
+                    for row in cycle_rows(client_id, period)
                 ],
             )

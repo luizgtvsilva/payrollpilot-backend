@@ -15,6 +15,9 @@ MAX_TOKENS = 4096
 class ModelReply:
     model: str  # the model ID that the reply names (stored with every call)
     text: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost: float | None = None  # USD, as OpenRouter returns it
 
 
 def complete_json(model: str, messages: list[dict[str, str]], schema: dict) -> ModelReply:
@@ -37,4 +40,9 @@ def complete_json(model: str, messages: list[dict[str, str]], schema: dict) -> M
     )
     if not response.choices:  # an error body with status 200
         raise OpenAIError("the reply has no choice")
-    return ModelReply(response.model or model, response.choices[0].message.content)
+    usage = response.usage
+    return ModelReply(
+        response.model or model, response.choices[0].message.content,
+        usage.prompt_tokens if usage else None, usage.completion_tokens if usage else None,
+        getattr(usage, "cost", None),
+    )

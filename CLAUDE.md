@@ -46,8 +46,9 @@ The design, the system design, the plans and the project log live in the Obsidia
 - `cryptography` (Fernet) for a data key per client. `openpyxl` and `csv` for files. Pydantic for model answers.
 - Model port with an OpenRouter adapter through the `openai` SDK (`payrollpilot/openrouter.py`). No LangChain in the
   pipeline. The fast model comes from `OPENROUTER_FAST_MODEL`; `OPENROUTER_STRONG_MODEL` waits for escalation (plan 7).
-- OpenTelemetry to `grafana/otel-lgtm`. Docker Compose runs everything: `docker compose up` starts `postgres`,
-  `redis`, the one-shot `rebuild`, `api` and `worker`.
+- OpenTelemetry (`payrollpilot/telemetry.py`) to the `lgtm` service (`grafana/otel-lgtm`), with the dashboards in
+  `grafana/`. Docker Compose runs everything: `docker compose up` starts `postgres`, `redis`, the one-shot `rebuild`,
+  `api`, `worker` and `lgtm`.
 - `defusedxml` must stay installed: openpyxl uses it to parse untrusted workbooks safely.
 - Tests: `uv run --env-file .env pytest`, with the `postgres` service running (`docker compose up -d postgres`).
 
@@ -60,6 +61,10 @@ The design, the system design, the plans and the project log live in the Obsidia
   `client_transaction(client_id)`, which sets the client for one transaction.
 - Every personal value is stored encrypted with the client's data key. Plain columns hold IDs, dates and statuses only.
 - Logs, traces and model requests carry IDs, never personal values.
+- Telemetry carries IDs, statuses and counts only: no prompt, no answer, no header and no cell value. Metric attributes
+  never carry an ID. Our spans record an error as its type (`telemetry.span`). The ready-made FastAPI, Celery and
+  psycopg instrumentation can still record the message of an unexpected exception (known limit, design 5.7), so code
+  must keep cell values out of exception messages.
 - A foreign key between two tables that both have `client_id` includes `client_id`.
 - A new table in `app` gets the client policy, or a place in `DIRECTORY_TABLES` (IDs only). A new plain column goes into
   `PLAIN_COLUMNS`. Both lists live in `tests/test_schema_security.py`; a change to them is a deliberate, reviewed step.

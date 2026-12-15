@@ -30,6 +30,13 @@ The design and the plans live outside this repository (see `CLAUDE.md`, "Where t
 15. Measure the mapping on the test set of header variants (calls the real model):
    `uv run --env-file .env python -m payrollpilot.mapping_measures`
 
+## Telemetry
+
+Grafana runs at http://localhost:3000 (the `lgtm` service). Open the dashboards "PayrollPilot · AI" (model calls,
+tokens, cost, latency) and "PayrollPilot · Uploads" (statuses, time to the first screen, tiers, findings, recent
+uploads and logs). Each upload request is one trace in Tempo. `lgtm` has no volume: `docker compose down` deletes the
+telemetry.
+
 ## Demo files
 
 The co-andes files follow the demo script: December (round 1 has the mistakes), January and February (renamed
